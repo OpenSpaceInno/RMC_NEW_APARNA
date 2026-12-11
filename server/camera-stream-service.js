@@ -59,7 +59,9 @@ export class CameraStreamService {
     this.rootDir = candidateRoots.find((dir) => fs.existsSync(path.join(dir, 'mediamtx.exe'))) || path.resolve(__dirname, '..');
     this.exePath = path.join(this.rootDir, 'mediamtx.exe');
     this.configPath = path.join(this.rootDir, 'mediamtx.yml');
-    this.hlsRootDir = path.join(__dirname, 'hls_live');
+    this.hlsRootDir = process.env.HLS_LIVE_DIR
+      ? path.resolve(process.env.HLS_LIVE_DIR)
+      : path.join(__dirname, 'hls_live');
     this.isRunning = false;
 
     /** @type {Map<string, { deviceId: string, streamName: string, ip: string, proc: import('child_process').ChildProcess | null, stopped: boolean, restartTimer: any, starting: boolean, codec: string | null, lastError: string | null, startedAt: number }>} */
@@ -94,6 +96,16 @@ export class CameraStreamService {
       cleanupOnExit();
       process.exit(0);
     });
+  }
+
+  setHlsRootDir(dir) {
+    if (!dir) return;
+    this.hlsRootDir = path.resolve(dir);
+    try {
+      fs.mkdirSync(this.hlsRootDir, { recursive: true });
+    } catch {
+      // ignore
+    }
   }
 
   getBinaryPath(name = 'ffmpeg') {

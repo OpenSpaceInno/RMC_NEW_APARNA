@@ -4,6 +4,8 @@
 FROM node:20-bookworm-slim AS frontend-builder
 WORKDIR /app
 
+ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1
+
 # Copy package manifests
 COPY package.json package-lock.json ./
 RUN npm ci

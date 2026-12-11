@@ -18,7 +18,7 @@ export const initialRoles = [
     description: 'Full unrestricted enterprise control across all plants, modules, security, devices, and settings.',
     color: 'purple',
     modules: [
-      '*', '/', '/gate-monitor', '/weighbridge', '/reports',
+      '*', '/', '/weighbridge',
       '/plants', '/users', '/device-config', '/settings', '/company-settings',
     ],
     permissions: [
@@ -38,7 +38,7 @@ export const initialRoles = [
     description: 'Administrator with all-plant access across assigned operational and user management modules.',
     color: 'blue',
     modules: [
-      '/', '/gate-monitor', '/weighbridge', '/reports', '/users',
+      '/', '/weighbridge', '/users',
     ],
     permissions: [
       'rbac:tab_users', 'rbac:tab_roles', 'rbac:tab_audit', 'rbac:refresh',
@@ -55,7 +55,7 @@ export const initialRoles = [
     name: 'Weighbridge In-charge / Operator',
     description: 'Performs precision tare and gross weighment captures, scale checks, and gate monitoring for their assigned plant.',
     color: 'emerald',
-    modules: ['/', '/weighbridge', '/gate-monitor', '/reports'],
+    modules: ['/', '/weighbridge'],
     permissions: ['weighbridge:capture', 'weighbridge:tare', 'weighbridge:gross', 'gate:read'],
     is_system: true,
   },

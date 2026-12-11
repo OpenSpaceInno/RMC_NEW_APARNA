@@ -566,10 +566,16 @@ const Weighbridge = () => {
 
   const handleImageError = () => {
     if (ftpEvidence && ftpEvidence.imageUrl.startsWith('/api')) {
-      const apiBase = (import.meta.env.VITE_API_URL || 'http://localhost:3002/api').replace(/\/api$/, '');
-      const fallbackUrl = `${apiBase}${ftpEvidence.imageUrl}`;
-      if (ftpEvidence.imageUrl !== fallbackUrl) {
-        setFtpEvidence(prev => prev ? { ...prev, imageUrl: fallbackUrl } : null);
+      const fallbackBase = import.meta.env.VITE_API_URL
+        ? import.meta.env.VITE_API_URL.replace(/\/api$/, '')
+        : import.meta.env.DEV
+        ? 'http://localhost:3001'
+        : '';
+      if (fallbackBase) {
+        const fallbackUrl = `${fallbackBase}${ftpEvidence.imageUrl}`;
+        if (ftpEvidence.imageUrl !== fallbackUrl) {
+          setFtpEvidence(prev => prev ? { ...prev, imageUrl: fallbackUrl } : null);
+        }
       }
     }
   };

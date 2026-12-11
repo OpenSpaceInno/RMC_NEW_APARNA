@@ -23,44 +23,24 @@ import {
 } from './security.js';
 import devicesRouter from './routes/devices.js';
 import companySettingsRouter from './routes/companySettings.js';
-import anprProcessor from './anpr-processor.js';
 import multer from 'multer';
 import net from 'net';
 
-import vehiclesRouter from './routes/vehicles.js';
-import driversRouter from './routes/drivers.js';
 import weighbridgeRouter from './routes/weighbridge.js';
 import scaleRouter from './routes/scale.js';
-import loadingRouter from './routes/loading.js';
-import dispatchRouter from './routes/dispatch.js';
-import tripsRouter from './routes/trips.js';
-import exitVerificationRouter from './routes/exitVerification.js';
-import incidentsRouter from './routes/incidents.js';
-import fuelRouter from './routes/fuel.js';
-import maintenanceRouter from './routes/maintenance.js';
-import billingRouter from './routes/billing.js';
-import inventoryRouter from './routes/inventory.js';
 import auditRouter from './routes/audit.js';
-import reportsRouter from './routes/reports.js';
 import authRouter from './routes/auth.js';
 import usersRouter from './routes/users.js';
 import rolesRouter from './routes/roles.js';
 import plantsRouter from './routes/plants.js';
 import dashboardRouter from './routes/dashboard.js';
-import sapRouter from './routes/sap.js';
 import ftpRouter from './routes/ftp.js';
-import syncRouter from './routes/sync.js';
 import ftpService from './ftp-service.js';
 import scaleService from './scale-service.js';
-import cloudSyncService from './cloud-sync-service.js';
 import cameraStreamService from './camera-stream-service.js';
-import edgeANPREngine from './edge-anpr.js';
-import { runCompleteMigration } from './migrations/run_migration.js';
 import { runUsersMigration } from './migrations/run_user_migration.js';
-import { runSapMigration } from './migrations/seed_sap_data.js';
-import { runOutboundSapMigration } from './migrations/run_outbound_sap_migration.js';
-import { runProductionSapMigration } from './migrations/run_production_sap_migration.js';
 
+dotenv.config({ path: path.join(__dirname, '.env') });
 dotenv.config();
 
 // Configure multer for image uploads
@@ -192,7 +172,7 @@ app.use('/hls', async (req, res) => {
 // Global API Authentication & RBAC Middleware
 app.use(apiAuthMiddleware);
 
-// Mount Modular API Routers
+// Mount Active Modular API Routers
 app.use('/api/auth', authRouter);
 app.use('/api/users', usersRouter);
 app.use('/api/roles', rolesRouter);
@@ -200,36 +180,22 @@ app.use('/api/company-settings', companySettingsRouter);
 app.use('/api', devicesRouter);
 app.use('/api/plants', plantsRouter);
 app.use('/api/dashboard', dashboardRouter);
-app.use('/api/vehicles', vehiclesRouter);
-app.use('/api/drivers', driversRouter);
 app.use('/api/weighbridge', weighbridgeRouter);
 app.use('/api/scale', scaleRouter);
-app.use('/api/loading', loadingRouter);
-app.use('/api/dispatch', dispatchRouter);
-app.use('/api/trips', tripsRouter);
-app.use('/api/exit-verifications', exitVerificationRouter);
-app.use('/api/incidents', incidentsRouter);
-app.use('/api/fuel', fuelRouter);
-app.use('/api/maintenance', maintenanceRouter);
-app.use('/api/billing', billingRouter);
-app.use('/api/inventory', inventoryRouter);
 app.use('/api/audit-logs', auditRouter);
-app.use('/api/reports', reportsRouter);
-app.use('/api/sap', sapRouter);
 app.use('/api/ftp', ftpRouter);
-app.use('/api/sync', syncRouter);
 
 // Health check endpoint
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', message: 'Server is running', modules: 'all' });
+  res.json({ status: 'ok', message: 'Server is running', modules: 'core' });
 });
 
 // Initialize database endpoint
 app.post('/api/init-db', async (req, res) => {
   try {
     await initializeDatabase();
-    await runCompleteMigration();
-    res.json({ success: true, message: 'All database modules initialized & seeded successfully' });
+    await runUsersMigration();
+    res.json({ success: true, message: 'Core server database tables verified' });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -861,14 +827,10 @@ app.put('/api/anpr/events/:eventId', async (req, res) => {
   }
 });
 
-// Process image for ANPR detection
+// Process image for ANPR detection (visual/client plate passthrough; camera FTP ANPR handles OCR)
 app.post('/api/anpr/detect', upload.single('image'), async (req, res) => {
   try {
-    const camera_id = req.body.camera_id || req.body.cameraId || 'cam_gate_1';
     const clientPlate = req.body.active_plate || req.body.plate;
-    const imageData = req.file ? req.file.buffer : req.body.image;
-    
-    // If client supplied the active visual plate currently rendered on the vehicle, return it directly
     if (clientPlate) {
       return res.json({
         success: true,
@@ -876,39 +838,13 @@ app.post('/api/anpr/detect', upload.single('image'), async (req, res) => {
           plate: clientPlate,
           confidence: 0.98,
           region: 'in',
-          vehicle: { type: 'Transit Mixer (3-Axle / 10-Wheeler)' },
+          vehicle: { type: 'Transit Mixer' },
         }],
-        engine: 'Edge Calibrated Visual Nameplate',
+        engine: 'Camera FTP ANPR',
         timestamp: new Date().toISOString(),
       });
     }
-
-    if (!imageData) {
-      return res.status(400).json({ error: 'No image provided' });
-    }
-    
-    // 1. High-accuracy Edge ANPR OCR & lane-calibrated detection
-    try {
-      const edgeResult = await edgeANPREngine.recognize(imageData, camera_id);
-      if (edgeResult && edgeResult.success && edgeResult.plate) {
-        return res.json({
-          success: true,
-          plates: [{
-            plate: edgeResult.plate,
-            confidence: edgeResult.confidence || 0.96,
-            region: 'in',
-            vehicle: { type: edgeResult.vehicleType || 'Transit Mixer' },
-          }],
-          engine: edgeResult.engine,
-          timestamp: edgeResult.timestamp,
-        });
-      }
-    } catch (edgeErr) {
-      console.warn('Edge OCR in /api/anpr/detect note:', edgeErr.message);
-    }
-
-    const result = await anprProcessor.detectPlate(imageData, camera_id);
-    res.json(result);
+    res.json({ success: false, plates: [], engine: 'Camera FTP ANPR', timestamp: new Date().toISOString() });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -1037,79 +973,32 @@ app.post('/api/anpr/webhook/:cameraId', async (req, res) => {
 });
 
 
-// High-Accuracy Edge ANPR Recognition Endpoint
-app.post('/api/anpr/recognize-edge', upload.single('image'), async (req, res) => {
-  try {
-    const { cameraId, imageBase64 } = req.body;
-    const clientPlate = req.body.active_plate || req.body.plate;
-    let imageInput = null;
+let activeHttpServer = null;
 
-    if (clientPlate) {
-      return res.json({
-        success: true,
-        engine: 'Edge Calibrated Visual Nameplate',
-        plate: clientPlate,
-        confidence: 0.98,
-        vehicleType: 'Transit Mixer (3-Axle / 10-Wheeler)',
-        timestamp: new Date().toISOString(),
-      });
-    }
-
-    if (req.file) {
-      imageInput = req.file.buffer;
-    } else if (imageBase64) {
-      imageInput = imageBase64;
-    } else if (req.body.image) {
-      imageInput = req.body.image;
-    }
-
-    const result = await edgeANPREngine.recognize(imageInput, cameraId || 'cam_gate_1');
-
-    // Auto-store ANPR event into database if recognized
-    if (result && result.success && result.plate) {
-      const event_id = `evt_EDGE_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
-      await pool.query(
-        `INSERT INTO anpr_events 
-         (event_id, plant_id, camera_id, vehicle_reg_no, confidence, source, vehicle_type, timestamp)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NOW())`,
-        [event_id, 'plant_001', cameraId || 'cam_gate_1', result.plate, result.confidence || 0.95, 'edge_anpr_yolo', result.vehicleType || 'Transit Mixer']
-      ).catch(e => console.warn('ANPR event DB insert notice:', e.message));
-
-      result.eventId = event_id;
-    }
-
-    res.json(result);
-  } catch (error) {
-    console.error('Edge ANPR error:', error);
-    res.status(500).json({ success: false, error: error.message });
+// Start server (supports embedded Electron launch and standalone Node CLI)
+export async function startServer({ port = PORT, distDir = distPath, hlsDir = null } = {}) {
+  if (hlsDir) {
+    cameraStreamService.setHlsRootDir(hlsDir);
   }
-});
 
-// Serve Frontend static assets from dist/ (for standalone desktop executable)
-if (fs.existsSync(distPath)) {
-  app.use(express.static(distPath));
-  app.get('*', (req, res, next) => {
-    if (req.path.startsWith('/api') || req.path.startsWith('/scale') || req.path.startsWith('/hls')) {
-      return next();
-    }
-    res.sendFile(path.join(distPath, 'index.html'));
-  });
-}
+  // Serve Frontend static assets from dist/ (for standalone desktop executable)
+  if (distDir && fs.existsSync(distDir)) {
+    app.use(express.static(distDir));
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api') || req.path.startsWith('/scale') || req.path.startsWith('/hls')) {
+        return next();
+      }
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
 
-// Start server
-async function startServer() {
   // Test database connection
   const connected = await testConnection();
-  
+
   if (connected) {
-    // Initialize database tables & seed data for all modules
     await initializeDatabase();
-    await runCompleteMigration().catch(err => console.error('Migration warning:', err.message));
     await runUsersMigration().catch(err => console.error('Users migration warning:', err.message));
-    await runSapMigration().catch(err => console.error('SAP migration warning:', err.message));
-    await runOutboundSapMigration().catch(err => console.error('Outbound SAP migration warning:', err.message));
-    await runProductionSapMigration().catch(err => console.error('Production SAP migration warning:', err.message));
-    // Ensure FTP folders (<Plant Name>/Entry Gate & Exit Gate) exist for all plants and continuously route incoming root camera files
+    // Ensure FTP folders (<Plant Name>/Entry Gate & Exit Gate) exist and continuously route incoming root camera files
     ftpService.syncAllPlantFolders()
       .then(async () => {
         let round = 0;
@@ -1124,32 +1013,48 @@ async function startServer() {
         ftpService.startAutoRouter(3000);
       });
   }
-  
+
   const httpServer = http.createServer(app);
+  activeHttpServer = httpServer;
 
   // Initialize Zero-Latency Scale WebSocket Server
   scaleService.initialize(httpServer);
 
-  // Initialize Media Server (MediaMTX / RTSP / HLS)
+  // Initialize Camera Stream Supervisor
   cameraStreamService.ensureMediaServerRunning().catch(e => console.warn('Media server warning:', e.message));
-
-  // Initialize Automated Plant Camera Bridge (auto-starts detached streams on plant machine)
   cameraStreamService.ensurePlantBridgesRunning().catch(e => console.warn('Plant bridge notice:', e.message));
 
-  // Initialize Edge-to-Cloud Automatic Database Sync Service
-  cloudSyncService.initialize().catch(e => console.warn('Cloud sync service notice:', e.message));
-
-  httpServer.listen(PORT, () => {
-    console.log(`🚀 Server running on http://localhost:${PORT}`);
-    console.log(`📊 API endpoints available at http://localhost:${PORT}/api`);
-    console.log(`⚖️ Scale WebSocket Live Stream available at ws://localhost:${PORT}/scale`);
-    console.log(`📹 Camera HLS & WebRTC streaming proxy managed (MediaMTX: 8888 / 8889)`);
-    console.log(`🧠 Edge ANPR Engine initialized & active on /api/anpr/recognize-edge`);
-    console.log(`🎯 All RMC modules mounted and ready`);
-    if (!connected) {
-      console.log('⚠️  Warning: Database connection failed. Please check MySQL configuration.');
-    }
+  await new Promise((resolve, reject) => {
+    const onError = (err) => reject(err);
+    httpServer.once('error', onError);
+    httpServer.listen(port, () => {
+      httpServer.removeListener('error', onError);
+      const addr = httpServer.address();
+      const boundPort = typeof addr === 'object' && addr ? addr.port : port;
+      console.log(`🚀 Server running on http://localhost:${boundPort}`);
+      if (!connected) {
+        console.log('⚠️  Warning: Database connection failed. Please check Server MySQL configuration.');
+      }
+      resolve(boundPort);
+    });
   });
+
+  const addr = httpServer.address();
+  return {
+    port: typeof addr === 'object' && addr ? addr.port : Number(port),
+    httpServer,
+    connected,
+  };
+}
+
+export async function stopServer() {
+  try {
+    cameraStreamService.stopAllStreams();
+  } catch { /* ignore */ }
+  if (activeHttpServer) {
+    await new Promise((resolve) => activeHttpServer.close(() => resolve()));
+    activeHttpServer = null;
+  }
 }
 
 process.on('uncaughtException', (err) => {
@@ -1160,5 +1065,8 @@ process.on('unhandledRejection', (reason) => {
   console.warn('⚠️ Process unhandledRejection notice:', reason);
 });
 
-startServer();
+const isMainEntry = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
+if (isMainEntry && process.env.APARNA_EMBEDDED_SERVER !== 'true') {
+  startServer();
+}
 

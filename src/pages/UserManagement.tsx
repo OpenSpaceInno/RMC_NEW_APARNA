@@ -53,7 +53,6 @@ import { toast } from 'sonner';
 export const AVAILABLE_MODULES = [
   { path: '/', label: 'Dashboard / Home' },
   { path: '/weighbridge', label: 'Weighbridge' },
-  { path: '/reports', label: 'Reports' },
   { path: '/plants', label: 'Plant Management' },
   { path: '/device-config', label: 'Device Configuration' },
   { path: '/settings', label: 'Company & Settings' },

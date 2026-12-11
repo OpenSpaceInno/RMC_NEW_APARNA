@@ -9,11 +9,11 @@ const __dirname = path.dirname(__filename);
 dotenv.config({ path: path.join(__dirname, '.env') });
 dotenv.config(); // fallback to cwd .env as well
 
-// Database connection parameters with support for APARNA_ prefixed environment variables
-const DB_HOST = process.env.APARNA_DB_HOST || process.env.APARNA_HOST || process.env.DB_HOST || 'localhost';
+// Database connection parameters (defaults to central Server MySQL DB)
+const DB_HOST = process.env.APARNA_DB_HOST || process.env.APARNA_HOST || process.env.DB_HOST || '213.210.37.249';
 const DB_PORT = Number(process.env.APARNA_DB_PORT || process.env.APARNA_PORT || process.env.DB_PORT) || 3306;
 const DB_USER = process.env.APARNA_DB_USER || process.env.APARNA_USER || process.env.DB_USER || 'root';
-const DB_PASSWORD = process.env.APARNA_DB_PASSWORD || process.env.APARNA_PASSWORD || process.env.DB_PASSWORD || '';
+const DB_PASSWORD = process.env.APARNA_DB_PASSWORD || process.env.APARNA_PASSWORD || process.env.DB_PASSWORD || 'dharani_db_pass';
 const DB_NAME = process.env.APARNA_DB_NAME || process.env.APARNA_NAME || process.env.DB_NAME || 'Aparna_RMC_Db';
 
 // 1. Initialization pool (multipleStatements: true) strictly for DDL migrations & seeds at startup
@@ -53,20 +53,30 @@ const pool = mysql.createPool({
   queueLimit: 0,
 });
 
-// Test connection
+// Test connection (connect directly to DB first; only attempt CREATE DATABASE if missing)
 async function testConnection() {
   try {
-    const dbName = DB_NAME;
-    const connection = await initPoolWithoutDb.getConnection();
-    await connection.query(`CREATE DATABASE IF NOT EXISTS \`${dbName}\``);
-    connection.release();
-
     const dbConnection = await pool.getConnection();
-    console.log('✅ MySQL Database connected successfully!');
+    await dbConnection.query('SELECT 1');
+    console.log(`✅ MySQL Server Database connected successfully! (${DB_HOST}:${DB_PORT}/${DB_NAME})`);
     dbConnection.release();
     return true;
   } catch (error) {
-    console.error('❌ MySQL connection failed:', error.message);
+    if (error.code === 'ER_BAD_DB_ERROR') {
+      try {
+        const connection = await initPoolWithoutDb.getConnection();
+        await connection.query(`CREATE DATABASE IF NOT EXISTS \`${DB_NAME}\``);
+        connection.release();
+        const dbConnection = await pool.getConnection();
+        console.log(`✅ MySQL Server Database created & connected! (${DB_HOST}:${DB_PORT}/${DB_NAME})`);
+        dbConnection.release();
+        return true;
+      } catch (createErr) {
+        console.error('❌ MySQL connection failed:', createErr.message);
+        return false;
+      }
+    }
+    console.error(`❌ MySQL connection failed (${DB_HOST}:${DB_PORT}/${DB_NAME}):`, error.message);
     return false;
   }
 }
@@ -89,12 +99,20 @@ async function ensureColumn(conn, dbName, tableName, columnName, alterSql) {
 async function initializeDatabase() {
   try {
     const dbName = DB_NAME;
-    const connection = await initPoolWithoutDb.getConnection();
-    await connection.query(`CREATE DATABASE IF NOT EXISTS \`${dbName}\``);
-    console.log(`✅ Database '${dbName}' ready`);
-    connection.release();
-
-    const dbConnection = await initPool.getConnection();
+    let dbConnection;
+    try {
+      dbConnection = await initPool.getConnection();
+    } catch (err) {
+      if (err.code === 'ER_BAD_DB_ERROR') {
+        const connection = await initPoolWithoutDb.getConnection();
+        await connection.query(`CREATE DATABASE IF NOT EXISTS \`${dbName}\``);
+        connection.release();
+        dbConnection = await initPool.getConnection();
+      } else {
+        throw err;
+      }
+    }
+    console.log(`✅ Server Database '${dbName}' ready (${DB_HOST}:${DB_PORT})`);
     const { hashPassword, isPlaintextPassword } = await import('./security.js');
 
     // =========================================================================

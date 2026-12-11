@@ -14,22 +14,7 @@ import {
   Layers, 
   Sparkles,
   LayoutDashboard,
-  LogIn,
   Scale,
-  Package,
-  CheckCircle,
-  Route,
-  Navigation,
-  BarChart3,
-  LogOut,
-  AlertTriangle,
-  Truck,
-  UserCircle,
-  Fuel,
-  Wrench,
-  Receipt,
-  Warehouse,
-  FileText,
   Settings,
   HelpCircle
 } from 'lucide-react';
@@ -54,28 +39,11 @@ import { toast } from 'sonner';
 export const ALL_SYSTEM_MODULES = [
   { path: '/', label: 'Operations Dashboard', group: 'Operations', icon: LayoutDashboard },
   { path: '/weighbridge', label: 'Weighbridge Console', group: 'Operations', icon: Scale },
-  { path: '/loading', label: 'Loading Console', group: 'Operations', icon: Package },
-  { path: '/dispatch', label: 'Dispatch Approval', group: 'Operations', icon: CheckCircle },
-
-  { path: '/trips', label: 'Trip Management', group: 'Tracking', icon: Navigation },
-  { path: '/trip-tracking', label: 'Live GPS Tracking', group: 'Tracking', icon: Route },
-  { path: '/trip-analytics', label: 'Trip Analytics', group: 'Tracking', icon: BarChart3 },
-  { path: '/exit-verification', label: 'Exit Verification', group: 'Tracking', icon: LogOut },
-  { path: '/incidents', label: 'Incident Management', group: 'Tracking', icon: AlertTriangle },
-  { path: '/audit-logs', label: 'Audit Trail', group: 'Tracking', icon: ShieldCheck },
-
-  { path: '/vehicles', label: 'Vehicle Management', group: 'Fleet', icon: Truck },
-  { path: '/drivers', label: 'Driver Management', group: 'Fleet', icon: UserCircle },
-  { path: '/fuel', label: 'Fuel Management', group: 'Fleet', icon: Fuel },
-  { path: '/maintenance', label: 'Maintenance Scheduler', group: 'Fleet', icon: Wrench },
-
-  { path: '/customer-portal', label: 'Customer Portal', group: 'Commercial', icon: Users },
-  { path: '/billing', label: 'Billing & Invoicing', group: 'Commercial', icon: Receipt },
-  { path: '/inventory', label: 'Raw Material Inventory', group: 'Commercial', icon: Warehouse },
-  { path: '/reports', label: 'Operational Reports', group: 'Commercial', icon: FileText },
-  { path: '/device-config', label: 'Device & Camera Config', group: 'Admin', icon: Settings },
+  { path: '/plants', label: 'Plant Management', group: 'Admin', icon: Layers },
   { path: '/users', label: 'User Management', group: 'Admin', icon: Users },
   { path: '/roles', label: 'Role Management', group: 'Admin', icon: ShieldCheck },
+  { path: '/device-config', label: 'Device & Camera Config', group: 'Admin', icon: Settings },
+  { path: '/settings', label: 'Company Settings', group: 'Admin', icon: Settings },
 ];
 
 const PRESET_COLORS = [
