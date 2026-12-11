@@ -80,8 +80,6 @@ services:
     environment:
       - PMA_HOST=db
       - PMA_PORT=3306
-      - PMA_USER=${DB_USER:-root}
-      - PMA_PASSWORD=${DB_PASSWORD:-dharani_db_pass}
       - PMA_ARBITRARY=1
       - UPLOAD_LIMIT=128M
     ports:
