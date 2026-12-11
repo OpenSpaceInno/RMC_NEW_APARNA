@@ -1,23 +1,23 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
-import { 
-  Factory, 
-  Scale, 
-  Lock, 
-  UserCircle, 
-  LogIn, 
-  Eye, 
-  EyeOff, 
-  ShieldCheck, 
-  Truck, 
-  Activity, 
-  CheckCircle2, 
+import { getAuthStorage } from '@/lib/api';
+import { useCompany } from '@/contexts/CompanyContext';
+import {
+  Factory,
+  Scale,
+  Lock,
+  UserCircle,
+  LogIn,
+  Eye,
+  EyeOff,
+  ShieldCheck,
+  Truck,
+  CheckCircle2,
   ArrowRight,
-  Sparkles,
   Camera,
   Cpu,
-  ShieldAlert
+  ShieldAlert,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -25,7 +25,8 @@ import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 
 export default function Login() {
-  const { login, isLoading, plants, switchPlant } = useAuth();
+  const { login, switchRole, isLoading, plants, switchPlant } = useAuth();
+  const { company } = useCompany();
   const navigate = useNavigate();
 
   const [username, setUsername] = useState('superadmin');
@@ -34,6 +35,7 @@ export default function Login() {
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [logoError, setLogoError] = useState(false);
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -41,14 +43,26 @@ export default function Login() {
     setSubmitting(true);
 
     try {
-      const success = await login({ 
-        username: username.trim(), 
-        password, 
-        plantId: selectedPlantId 
+      const success = await login({
+        username: username.trim(),
+        password,
+        plantId: selectedPlantId,
       });
 
       if (success) {
-        navigate('/gate-monitor');
+        let targetPath = '/weighbridge';
+        try {
+          const raw = getAuthStorage()?.getItem('rmc_auth_user');
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (String(parsed?.roleId || '').toLowerCase() === 'admin') {
+              targetPath = '/dashboard';
+            }
+          }
+        } catch {
+          // ignore
+        }
+        navigate(targetPath);
       } else {
         setErrorMessage('Invalid login details');
       }
@@ -59,189 +73,194 @@ export default function Login() {
     }
   };
 
-  const fillQuickPreset = (userType: 'super_admin' | 'plant_pl01' | 'weigh_op' | 'miyapur_op') => {
+  const handleQuickRoleAccess = async (roleId: 'super_admin' | 'admin' | 'weighbridge_operator') => {
     setErrorMessage(null);
-    if (userType === 'super_admin') {
-      setUsername('superadmin');
-      setPassword('superadmin123');
-      setSelectedPlantId('all');
-    } else if (userType === 'plant_pl01') {
-      setUsername('plant_pl01');
-      setPassword('plant123');
-      setSelectedPlantId('PL01');
-      switchPlant('PL01');
-    } else if (userType === 'weigh_op') {
-      setUsername('weigh_op');
-      setPassword('weigh123');
-      setSelectedPlantId('PL01');
-      switchPlant('PL01');
-    } else {
-      setUsername('op_miyapur');
-      setPassword('plant123');
-      setSelectedPlantId('PL02');
-      switchPlant('PL02');
+    setSubmitting(true);
+    try {
+      const ok = await switchRole(roleId);
+      if (ok) {
+        navigate(roleId === 'admin' ? '/dashboard' : '/weighbridge');
+      }
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Unable to switch role');
+    } finally {
+      setSubmitting(false);
     }
   };
 
-  return (
-    <div className="min-h-screen w-full bg-slate-950 text-slate-100 flex flex-col justify-between selection:bg-amber-500 selection:text-slate-950">
-      {/* Background ambient lighting */}
-      <div className="fixed inset-0 pointer-events-none overflow-hidden z-0">
-        <div className="absolute -top-40 -left-40 w-[600px] h-[600px] bg-amber-500/10 rounded-full blur-[140px]" />
-        <div className="absolute top-1/2 -right-40 w-[550px] h-[550px] bg-orange-600/10 rounded-full blur-[150px]" />
-        <div className="absolute -bottom-40 left-1/3 w-[500px] h-[500px] bg-blue-600/10 rounded-full blur-[140px]" />
-        <div className="absolute inset-0 bg-[linear-gradient(to_right,#33415510_1px,transparent_1px),linear-gradient(to_bottom,#33415510_1px,transparent_1px)] bg-[size:32px_32px]" />
-      </div>
+  const brandName = company?.companyName || 'Aparna RMC Ltd.';
+  const firmSubtitle = company?.firmName || 'Aparna Ready Mix Concrete Pvt. Ltd. • Plant Operations ERP';
+  const plantCount = plants.length > 0 ? plants.length : 1;
 
-      {/* Top Header */}
-      <header className="relative z-10 border-b border-slate-800/80 bg-slate-950/75 backdrop-blur-xl px-6 py-3.5 flex items-center justify-between">
+  return (
+    <div className="min-h-screen w-full bg-[#F3F5F7] text-[#1E293B] flex flex-col justify-between relative selection:bg-[#F28C00] selection:text-white">
+      {/* Clean White Enterprise Top Bar */}
+      <header className="relative z-10 border-b border-[#E2E8F0] bg-white px-6 lg:px-10 py-3.5 flex items-center justify-between shadow-sm">
         <div className="flex items-center gap-3.5">
-          <div className="h-10 w-10 rounded-xl bg-gradient-to-tr from-amber-500 via-orange-500 to-amber-600 flex items-center justify-center shadow-lg shadow-amber-500/25 ring-1 ring-amber-400/40">
-            <Factory className="h-5 w-5 text-slate-950 font-black" />
-          </div>
+          {company?.logoUrl && !logoError ? (
+            <div className="h-10 w-10 rounded-lg bg-[#F3F5F7] border border-[#E2E8F0] p-1 flex items-center justify-center overflow-hidden">
+              <img
+                src={company.logoUrl}
+                alt={brandName}
+                className="h-full w-full object-contain"
+                onError={() => setLogoError(true)}
+              />
+            </div>
+          ) : (
+            <div className="h-10 w-10 rounded-lg bg-[#263746] flex items-center justify-center shadow-sm border-b-2 border-[#F28C00]">
+              <Factory className="h-5 w-5 text-[#F28C00]" />
+            </div>
+          )}
+
           <div>
-            <div className="flex items-center gap-2">
-              <span className="font-extrabold text-lg tracking-tight bg-gradient-to-r from-amber-200 via-white to-slate-200 bg-clip-text text-transparent">
-                Aparna RMC
+            <div className="flex items-center gap-2.5">
+              <span className="text-base font-bold tracking-tight text-[#263746]">
+                {brandName}
               </span>
-              <Badge variant="outline" className="text-[10px] uppercase font-bold tracking-wider bg-amber-500/10 text-amber-300 border-amber-500/30">
-                Ready-Mix Concrete
+              <Badge
+                variant="outline"
+                className="text-[10px] uppercase font-semibold tracking-wider bg-[#F28C00]/10 text-[#F28C00] border-[#F28C00]/30 px-2 py-0.5"
+              >
+                Enterprise Suite
               </Badge>
             </div>
-            <p className="text-[11px] text-slate-400 font-medium">Aparna Enterprises Limited • Plant Operations & Telemetry</p>
+            <p className="text-[11px] text-[#64748B] font-medium truncate max-w-md">
+              {firmSubtitle}
+            </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-4 text-xs">
-          <div className="hidden sm:flex items-center gap-2.5 bg-slate-900/90 border border-slate-800 px-3.5 py-1.5 rounded-full shadow-inner">
+        <div className="flex items-center gap-3 text-xs">
+          <div className="hidden md:flex items-center gap-2 bg-[#F3F5F7] border border-[#E2E8F0] px-3.5 py-1.5 rounded-full">
             <span className="relative flex h-2 w-2">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-              <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-500 opacity-75" />
+              <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-600" />
             </span>
-            <span className="text-slate-300 font-mono text-[11px]">System Online • Toledo Scale Synchronized</span>
+            <span className="text-[#263746] font-medium text-[11px]">
+              System Online • {plantCount} {plantCount === 1 ? 'Plant' : 'Plants'} Connected
+            </span>
           </div>
-          <Badge variant="secondary" className="bg-slate-900 text-slate-400 border border-slate-800 text-[11px] font-mono">
-            v2.4.0-Enterprise
+          <Badge
+            variant="secondary"
+            className="bg-[#263746] text-white border-0 text-[11px] font-medium px-2.5 py-1"
+          >
+            v2.4 Enterprise
           </Badge>
         </div>
       </header>
 
-      {/* Main Content: Split Hero & Login Console */}
+      {/* Main Split Showcase & Sign-In Console */}
       <main className="relative z-10 flex-1 flex items-center justify-center p-4 sm:p-6 lg:p-10 max-w-7xl mx-auto w-full">
-        <div className="w-full grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch rounded-3xl overflow-hidden border border-slate-800/80 bg-slate-900/40 backdrop-blur-2xl shadow-2xl shadow-black/80">
-          
-          {/* Left Hero & RMC Brand Showcase (Visible on Large Screens) */}
-          <div className="lg:col-span-7 relative min-h-[420px] lg:min-h-[620px] p-8 lg:p-12 flex flex-col justify-between overflow-hidden bg-slate-950">
-            {/* Cinematic RMC Plant Background Image */}
-            <div 
-              className="absolute inset-0 bg-cover bg-center transition-transform duration-1000 scale-105"
-              style={{ backgroundImage: `url('/images/rmc-plant-hero.jpg')` }}
-            />
-            {/* Dual gradient overlay for high legibility */}
-            <div className="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-950/70 to-slate-950/40" />
-            <div className="absolute inset-0 bg-gradient-to-r from-slate-950/90 via-slate-950/40 to-transparent" />
+        <div className="w-full grid grid-cols-1 lg:grid-cols-12 rounded-2xl overflow-hidden border border-[#E2E8F0] bg-white shadow-[0_20px_50px_-15px_rgba(38,55,70,0.16)]">
 
-            {/* Top Brand Pill */}
-            <div className="relative z-10">
-              <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-amber-500/20 border border-amber-500/40 backdrop-blur-md text-amber-300 text-xs font-semibold mb-4 shadow-lg shadow-amber-500/10">
-                <Truck className="h-3.5 w-3.5 text-amber-400" />
-                Transit Mixer & Weighbridge Automation
+          {/* Left Visual Showcase — Real Uploaded Morning RMC Plant Photograph */}
+          <div className="lg:col-span-7 relative min-h-[380px] lg:min-h-[600px] p-8 lg:p-12 flex flex-col justify-between overflow-hidden bg-[#263746]">
+            {/* Uploaded Daylight Plant Photograph (cropped cleanly via object-cover / bg-cover without stretching) */}
+            <div
+              role="img"
+              aria-label="Aparna Ready-Mix Concrete batching plant with cement silos and transit mixer truck"
+              className="absolute inset-0 bg-cover bg-[center_42%]"
+              style={{ backgroundImage: `url('/images/rmc-plant-morning.jpg')` }}
+            />
+            {/* Subtle transparent Industrial Navy overlay preserving blue sky, orange silos & transit mixer */}
+            <div className="absolute inset-0 bg-gradient-to-t from-[#263746]/90 via-[#263746]/45 to-[#263746]/30" />
+            <div className="absolute inset-0 bg-gradient-to-r from-[#263746]/75 via-[#263746]/25 to-transparent" />
+
+            {/* Top Hero Headline */}
+            <div className="relative z-10 max-w-xl">
+              <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-[#263746]/80 border border-[#56A9E8]/40 backdrop-blur-sm text-white text-xs font-semibold mb-5 shadow-sm">
+                <Truck className="h-3.5 w-3.5 text-[#F28C00]" />
+                <span>Automated Gate-to-Exit Telemetry</span>
               </div>
 
-              <h1 className="text-3xl sm:text-4xl lg:text-5xl font-black tracking-tight text-white leading-tight">
+              <h1 className="text-3xl sm:text-4xl lg:text-[44px] font-extrabold tracking-tight text-white leading-[1.14] drop-shadow-sm">
                 Precision RMC <br />
-                <span className="bg-gradient-to-r from-amber-400 via-orange-400 to-amber-200 bg-clip-text text-transparent">
+                <span className="text-[#F28C00]">
                   Plant Operations
                 </span>
               </h1>
-              <p className="mt-3 text-slate-300 text-sm sm:text-base max-w-lg leading-relaxed font-normal drop-shadow">
-                Real-time electronic weighbridge capture, multi-angle camera feeds, and automated gate security designed for zero-leakage concrete dispatch.
+              <p className="mt-3.5 text-white/95 text-sm sm:text-base max-w-md leading-relaxed drop-shadow-sm">
+                {company?.tagline || 'Real-time electronic weighbridge capture, AI-powered ANPR gate security, and multi-plant dispatch control built for zero-leakage concrete operations.'}
               </p>
             </div>
 
-            {/* Live Operational Metrics & Telemetry Cards */}
-            <div className="relative z-10 mt-8 space-y-3">
-              <div className="grid grid-cols-3 gap-3 text-left">
-                <div className="bg-slate-900/80 backdrop-blur-md border border-slate-700/60 rounded-xl p-3 shadow-lg">
-                  <div className="flex items-center gap-1.5 text-amber-400 text-xs font-semibold">
+            {/* Bottom Operational Telemetry Cards & Compliance Strip */}
+            <div className="relative z-10 mt-10 space-y-3">
+              <div className="grid grid-cols-3 gap-3">
+                <div className="rounded-xl bg-[#263746]/75 backdrop-blur-md border border-white/20 p-3.5 shadow-sm">
+                  <div className="flex items-center gap-1.5 text-[#F28C00] text-[11px] font-semibold">
                     <Scale className="h-3.5 w-3.5" />
-                    Scale Toledo
+                    <span>Weighbridge</span>
                   </div>
-                  <div className="text-lg font-bold text-white mt-1">±0.05%</div>
-                  <div className="text-[10px] text-slate-400 font-mono">Pitless Scale Precision</div>
+                  <div className="text-xl font-bold text-white mt-1 tracking-tight tabular-nums">±0.05%</div>
+                  <div className="text-[10px] text-white/80 font-medium mt-0.5">Toledo Scale Precision</div>
                 </div>
 
-                <div className="bg-slate-900/80 backdrop-blur-md border border-slate-700/60 rounded-xl p-3 shadow-lg">
-                  <div className="flex items-center gap-1.5 text-emerald-400 text-xs font-semibold">
+                <div className="rounded-xl bg-[#263746]/75 backdrop-blur-md border border-white/20 p-3.5 shadow-sm">
+                  <div className="flex items-center gap-1.5 text-[#56A9E8] text-[11px] font-semibold">
                     <Camera className="h-3.5 w-3.5" />
-                    Edge ANPR
+                    <span>Edge ANPR</span>
                   </div>
-                  <div className="text-lg font-bold text-white mt-1">99.4%</div>
-                  <div className="text-[10px] text-slate-400 font-mono">Vehicle Plate Accuracy</div>
+                  <div className="text-xl font-bold text-white mt-1 tracking-tight tabular-nums">99.4%</div>
+                  <div className="text-[10px] text-white/80 font-medium mt-0.5">Plate Recognition</div>
                 </div>
 
-                <div className="bg-slate-900/80 backdrop-blur-md border border-slate-700/60 rounded-xl p-3 shadow-lg">
-                  <div className="flex items-center gap-1.5 text-blue-400 text-xs font-semibold">
+                <div className="rounded-xl bg-[#263746]/75 backdrop-blur-md border border-white/20 p-3.5 shadow-sm">
+                  <div className="flex items-center gap-1.5 text-emerald-400 text-[11px] font-semibold">
                     <Cpu className="h-3.5 w-3.5" />
-                    Turnaround
+                    <span>Turnaround</span>
                   </div>
-                  <div className="text-lg font-bold text-white mt-1">&lt; 45s</div>
-                  <div className="text-[10px] text-slate-400 font-mono">Gross Weight Velocity</div>
+                  <div className="text-xl font-bold text-white mt-1 tracking-tight tabular-nums">&lt; 45s</div>
+                  <div className="text-[10px] text-white/80 font-medium mt-0.5">Dispatch Velocity</div>
                 </div>
               </div>
 
-              {/* Security & Status Pill */}
-              <div className="bg-slate-950/80 backdrop-blur-md border border-slate-800 rounded-xl px-4 py-2.5 flex items-center justify-between text-xs text-slate-300">
+              <div className="rounded-xl bg-[#263746]/85 backdrop-blur-md border border-white/15 px-4 py-2.5 flex items-center justify-between text-[11px] text-white">
                 <div className="flex items-center gap-2">
-                  <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-                  <span className="font-medium">Encrypted Hardware Interfacing</span>
+                  <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+                  <span className="font-medium">Encrypted Hardware &amp; Cloud Sync</span>
                 </div>
-                <span className="text-[11px] text-slate-400 font-mono">ISO 9001:2015 Compliant</span>
+                <span className="text-white/75 font-medium hidden sm:inline">ISO 9001:2015 Compliant</span>
               </div>
             </div>
           </div>
 
-          {/* Right Authentication Console */}
-          <div className="lg:col-span-5 p-6 sm:p-8 lg:p-10 flex flex-col justify-center bg-slate-900/90 relative">
-            <div className="max-w-md w-full mx-auto space-y-6">
-              
-              {/* Card Header */}
-              <div>
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs font-mono font-bold uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
+          {/* Right Authentication Console — Clean White Industrial Panel */}
+          <div className="lg:col-span-5 p-7 sm:p-10 lg:p-12 flex flex-col justify-between bg-white border-t lg:border-t-0 lg:border-l border-[#E2E8F0]">
+            <div className="max-w-sm w-full mx-auto my-auto space-y-6">
+              {/* Header */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-[#F28C00] flex items-center gap-1.5">
                     <ShieldCheck className="h-4 w-4" />
                     Security Terminal
                   </span>
-                  <Badge variant="outline" className="text-[10px] bg-slate-800 text-slate-300 border-slate-700">
-                    Live Portal
-                  </Badge>
+                  <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-[#263746] bg-[#56A9E8]/15 border border-[#56A9E8]/30 px-2.5 py-0.5 rounded-full">
+                    Encrypted Portal
+                  </span>
                 </div>
-                <h2 className="text-2xl font-black tracking-tight text-white">
-                  Plant Operator Sign In
+                <h2 className="text-2xl font-bold tracking-tight text-[#263746] pt-1">
+                  Operator Sign In
                 </h2>
-                <p className="text-xs text-slate-400 mt-1">
-                  Authenticate your credentials to access gate monitors, weighment capture, and telemetry controls.
+                <p className="text-xs text-[#64748B] leading-relaxed">
+                  Enter your credentials to access live gate feeds, weighment capture, and plant controls.
                 </p>
               </div>
 
-              {/* Error Message Box */}
+              {/* Error Alert */}
               {errorMessage && (
-                <div className="p-3 bg-red-500/15 border border-red-500/40 rounded-xl text-xs text-red-200 flex items-center gap-2.5 animate-in fade-in slide-in-from-top-1 shadow-lg shadow-red-950/40">
-                  <div className="h-6 w-6 rounded-lg bg-red-500/20 border border-red-500/30 flex items-center justify-center shrink-0">
-                    <ShieldAlert className="h-3.5 w-3.5 text-red-400" />
-                  </div>
-                  <div className="font-semibold text-red-200">{errorMessage}</div>
+                <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-center gap-2.5">
+                  <ShieldAlert className="h-4 w-4 text-red-600 shrink-0" />
+                  <span className="font-medium">{errorMessage}</span>
                 </div>
               )}
 
-              {/* Login Form */}
+              {/* Sign-In Form */}
               <form onSubmit={handleLoginSubmit} className="space-y-4">
-                
-                {/* Plant Selector */}
+                {/* Plant Terminal Selector */}
                 <div className="space-y-1.5">
-                  <Label htmlFor="plant-select" className="text-xs font-semibold text-slate-300 flex items-center justify-between">
-                    <span>Operating Plant Terminal</span>
-                    <span className="text-[10px] text-amber-400/90 font-mono">Multi-Plant Terminal</span>
+                  <Label htmlFor="plant-select" className="text-xs font-semibold text-[#263746]">
+                    Plant Terminal
                   </Label>
                   <div className="relative">
                     <select
@@ -254,24 +273,24 @@ export default function Login() {
                           switchPlant(val);
                         }
                       }}
-                      className="w-full bg-slate-950/90 border border-slate-800 hover:border-slate-700 text-white rounded-xl py-2.5 pl-10 pr-4 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-amber-500/50 focus:border-amber-500 transition-all cursor-pointer shadow-inner"
+                      className="w-full h-10 bg-white border border-[#E2E8F0] hover:border-[#56A9E8] text-[#1E293B] rounded-md py-2 pl-10 pr-4 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-[#F28C00]/30 focus:border-[#F28C00] transition-all cursor-pointer"
                     >
-                      <option value="all" className="bg-slate-900 text-amber-300 py-1">
-                        All Plants (Super Admin Terminal)
+                      <option value="all">
+                        All Plants (Enterprise Control)
                       </option>
                       {plants.map((p) => (
-                        <option key={p.id} value={p.id} className="bg-slate-900 text-white py-1">
-                          {p.name} ({p.code}) • {p.city}
+                        <option key={p.id} value={p.id}>
+                          {p.name} ({p.code})
                         </option>
                       ))}
                     </select>
-                    <Factory className="h-4 w-4 text-amber-400 absolute left-3.5 top-3 pointer-events-none" />
+                    <Factory className="h-4 w-4 text-[#F28C00] absolute left-3.5 top-3 pointer-events-none" />
                   </div>
                 </div>
 
-                {/* Username Input */}
+                {/* Username */}
                 <div className="space-y-1.5">
-                  <Label htmlFor="username" className="text-xs font-semibold text-slate-300">
+                  <Label htmlFor="username" className="text-xs font-semibold text-[#263746]">
                     Operator ID / Username
                   </Label>
                   <div className="relative">
@@ -280,21 +299,19 @@ export default function Login() {
                       type="text"
                       value={username}
                       onChange={(e) => setUsername(e.target.value)}
-                      placeholder="e.g. admin or weigh_op"
+                      placeholder="Enter username"
                       required
-                      className="bg-slate-950/90 border-slate-800 hover:border-slate-700 text-white pl-10 rounded-xl text-xs h-10 focus-visible:ring-amber-500/50 focus-visible:border-amber-500 transition-all shadow-inner"
+                      className="bg-white border-[#E2E8F0] text-[#1E293B] pl-10 text-xs h-10 focus-visible:ring-[#F28C00]/30 focus-visible:border-[#F28C00]"
                     />
-                    <UserCircle className="h-4 w-4 text-slate-500 absolute left-3.5 top-3" />
+                    <UserCircle className="h-4 w-4 text-[#64748B] absolute left-3.5 top-3" />
                   </div>
                 </div>
 
-                {/* Password Input */}
+                {/* Password */}
                 <div className="space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <Label htmlFor="password" className="text-xs font-semibold text-slate-300">
-                      Security Password
-                    </Label>
-                  </div>
+                  <Label htmlFor="password" className="text-xs font-semibold text-[#263746]">
+                    Security Password
+                  </Label>
                   <div className="relative">
                     <Input
                       id="password"
@@ -303,163 +320,82 @@ export default function Login() {
                       onChange={(e) => setPassword(e.target.value)}
                       placeholder="••••••••"
                       required
-                      className="bg-slate-950/90 border-slate-800 hover:border-slate-700 text-white pl-10 pr-10 rounded-xl text-xs h-10 focus-visible:ring-amber-500/50 focus-visible:border-amber-500 transition-all shadow-inner"
+                      className="bg-white border-[#E2E8F0] text-[#1E293B] pl-10 pr-10 text-xs h-10 focus-visible:ring-[#F28C00]/30 focus-visible:border-[#F28C00]"
                     />
-                    <Lock className="h-4 w-4 text-slate-500 absolute left-3.5 top-3" />
+                    <Lock className="h-4 w-4 text-[#64748B] absolute left-3.5 top-3" />
                     <button
                       type="button"
                       onClick={() => setShowPassword(!showPassword)}
-                      className="absolute right-3 top-2.5 text-slate-400 hover:text-slate-200 transition-colors"
+                      className="absolute right-3 top-2.5 text-[#64748B] hover:text-[#263746] transition-colors"
                       tabIndex={-1}
                       title={showPassword ? 'Hide password' : 'Show password'}
                     >
-                      {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4 text-slate-500" />}
+                      {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                     </button>
                   </div>
                 </div>
 
-                {/* Submit Sign In Button */}
-                <Button 
-                  type="submit" 
+                {/* Primary Industrial Orange CTA */}
+                <Button
+                  type="submit"
                   disabled={submitting || isLoading}
-                  className="w-full h-11 rounded-xl font-bold text-sm bg-gradient-to-r from-amber-500 via-orange-500 to-amber-600 hover:from-amber-600 hover:to-orange-600 text-slate-950 shadow-lg shadow-amber-500/25 transition-all transform active:scale-[0.99] flex items-center justify-center gap-2 mt-2"
+                  className="w-full h-11 rounded-md font-semibold text-sm bg-[#F28C00] hover:bg-[#d97c00] text-white shadow-sm transition-all flex items-center justify-center gap-2 mt-2"
                 >
                   {submitting ? (
                     <>
-                      <div className="h-4 w-4 border-2 border-slate-950 border-t-transparent rounded-full animate-spin" />
-                      <span>Authenticating Operator...</span>
+                      <div className="h-4 w-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                      <span>Authenticating...</span>
                     </>
                   ) : (
                     <>
                       <LogIn className="h-4 w-4" />
-                      <span>Sign In to Plant Console</span>
-                      <ArrowRight className="h-4 w-4 ml-1 opacity-70" />
+                      <span>Sign In to Console</span>
+                      <ArrowRight className="h-4 w-4 ml-0.5 opacity-85" />
                     </>
                   )}
                 </Button>
-
-                {/* Quick Preset Selector with Designated Plant Terminals */}
-                <div className="pt-3 border-t border-slate-800/80">
-                  <div className="flex items-center justify-between text-[11px] text-slate-400 mb-2">
-                    <span className="font-medium text-slate-400">Quick Test Credentials (Role & Plant Scoped):</span>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => fillQuickPreset('super_admin')}
-                      className={`text-left p-2 rounded-xl border transition-all flex flex-col justify-between ${
-                        username === 'superadmin' 
-                          ? 'bg-purple-950/40 border-purple-500/50 text-purple-200 shadow-md shadow-purple-950/50' 
-                          : 'bg-slate-950/60 border-slate-800/80 text-slate-300 hover:bg-slate-800/50 hover:border-slate-700'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <span className="flex items-center gap-1.5 font-bold text-[11px] truncate">
-                          <ShieldCheck className="h-3.5 w-3.5 text-purple-400 shrink-0" />
-                          Super Admin
-                        </span>
-                        <Badge variant="outline" className="text-[9px] px-1 py-0 bg-purple-500/10 border-purple-500/30 text-purple-300">
-                          All Plants
-                        </Badge>
-                      </div>
-                      <div className="mt-1 text-[10px] text-slate-400 font-mono">superadmin / superadmin123</div>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => fillQuickPreset('plant_pl01')}
-                      className={`text-left p-2 rounded-xl border transition-all flex flex-col justify-between ${
-                        username === 'plant_pl01' 
-                          ? 'bg-sky-950/40 border-sky-500/50 text-sky-200 shadow-md shadow-sky-950/50' 
-                          : 'bg-slate-950/60 border-slate-800/80 text-slate-300 hover:bg-slate-800/50 hover:border-slate-700'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <span className="flex items-center gap-1.5 font-bold text-[11px] truncate">
-                          <Factory className="h-3.5 w-3.5 text-sky-400 shrink-0" />
-                          Plant User
-                        </span>
-                        <Badge variant="outline" className="text-[9px] px-1 py-0 bg-sky-500/10 border-sky-500/30 text-sky-300">
-                          Plant PL01
-                        </Badge>
-                      </div>
-                      <div className="mt-1 text-[10px] text-slate-400 font-mono">plant_pl01 / plant123</div>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => fillQuickPreset('miyapur_op')}
-                      className={`text-left p-2 rounded-xl border transition-all flex flex-col justify-between ${
-                        username === 'op_miyapur' 
-                          ? 'bg-blue-950/40 border-blue-500/50 text-blue-200 shadow-md shadow-blue-950/50' 
-                          : 'bg-slate-950/60 border-slate-800/80 text-slate-300 hover:bg-slate-800/50 hover:border-slate-700'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <span className="flex items-center gap-1.5 font-bold text-[11px] truncate">
-                          <Factory className="h-3.5 w-3.5 text-blue-400 shrink-0" />
-                          Miyapur Plant
-                        </span>
-                        <Badge variant="outline" className="text-[9px] px-1 py-0 bg-blue-500/10 border-blue-500/30 text-blue-300">
-                          Plant PL02
-                        </Badge>
-                      </div>
-                      <div className="mt-1 text-[10px] text-slate-400 font-mono">op_miyapur / plant123</div>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => fillQuickPreset('weigh_op')}
-                      className={`text-left p-2 rounded-xl border transition-all flex flex-col justify-between ${
-                        username === 'weigh_op' 
-                          ? 'bg-emerald-950/40 border-emerald-500/50 text-emerald-200 shadow-md shadow-emerald-950/50' 
-                          : 'bg-slate-950/60 border-slate-800/80 text-slate-300 hover:bg-slate-800/50 hover:border-slate-700'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <span className="flex items-center gap-1.5 font-bold text-[11px] truncate">
-                          <Scale className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
-                          Weigh Op
-                        </span>
-                        <Badge variant="outline" className="text-[9px] px-1 py-0 bg-emerald-500/10 border-emerald-500/30 text-emerald-300">
-                          Plant PL01
-                        </Badge>
-                      </div>
-                      <div className="mt-1 text-[10px] text-slate-400 font-mono">weigh_op / weigh123</div>
-                    </button>
-                  </div>
-                </div>
-
               </form>
+            </div>
 
-              {/* Bottom Security Note */}
-              <div className="pt-2 text-center">
-                <p className="text-[11px] text-slate-500 flex items-center justify-center gap-1.5 font-medium">
-                  <Lock className="h-3 w-3 text-slate-500" />
-                  Protected by Aparna 256-bit Gate & Scale Encryption Protocol
-                </p>
+            {/* Subtle, Negligible-Space Quick Demo Role Access */}
+            <div className="max-w-sm w-full mx-auto pt-3 mt-4 border-t border-[#E2E8F0] flex items-center justify-between text-[10px] text-[#64748B] opacity-55 hover:opacity-100 transition-opacity">
+              <span className="tracking-wide uppercase font-medium">Demo:</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => handleQuickRoleAccess('super_admin')}
+                  className="px-1.5 py-0.5 rounded hover:bg-[#F3F5F7] hover:text-[#263746] transition-colors"
+                >
+                  Super Admin
+                </button>
+                <span className="text-[#E2E8F0]">·</span>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => handleQuickRoleAccess('admin')}
+                  className="px-1.5 py-0.5 rounded hover:bg-[#F3F5F7] hover:text-[#263746] transition-colors"
+                >
+                  Admin
+                </button>
+                <span className="text-[#E2E8F0]">·</span>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => handleQuickRoleAccess('weighbridge_operator')}
+                  className="px-1.5 py-0.5 rounded hover:bg-[#F3F5F7] hover:text-[#263746] transition-colors"
+                >
+                  Weigh Op
+                </button>
               </div>
-
             </div>
           </div>
-
         </div>
       </main>
 
-      {/* Footer info */}
-      <footer className="relative z-10 border-t border-slate-800/80 bg-slate-950/80 backdrop-blur-xl px-6 py-3.5 text-xs text-slate-500">
-        <div className="flex flex-col sm:flex-row items-center justify-between gap-2 max-w-7xl mx-auto">
-          <div>
-            © {new Date().getFullYear()} <span className="text-slate-400 font-medium">Aparna Enterprises Limited</span>. Ready Mix Concrete Division. All rights reserved.
-          </div>
-          <div className="flex items-center gap-3 text-[11px]">
-            <span>Toledo Scale Calibration: Active</span>
-            <span>•</span>
-            <span>ANPR Engine: Online</span>
-            <span>•</span>
-            <span className="text-emerald-400 font-mono font-medium">TLS 1.3 Certified</span>
-          </div>
-        </div>
+      {/* Minimal Enterprise Footer */}
+      <footer className="relative z-10 py-3 px-6 text-center text-[11px] text-[#64748B]">
+        {company?.firmName || 'Aparna Ready Mix Concrete Pvt. Ltd.'} • Enterprise Weighbridge &amp; ANPR Security Platform
       </footer>
     </div>
   );

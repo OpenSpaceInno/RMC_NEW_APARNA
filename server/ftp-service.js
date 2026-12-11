@@ -27,6 +27,8 @@ export function mapLocationToFolderName(location) {
 class FtpService {
   constructor() {
     this.userTokens = {};
+    this._recentIpDetections = [];
+    this._routerTimer = null;
     this.config = {
       host: process.env.SFTPGO_HOST || '213.210.37.249',
       apiUrl: (process.env.SFTPGO_API_URL || 'http://sftpgo-zkiu7thmtlpwpdojnucvhahr.213.210.37.249.sslip.io/api/v2').replace(/\/+$/, ''),
@@ -34,7 +36,7 @@ class FtpService {
       adminPass: process.env.SFTPGO_ADMIN_PASS || 'Demo#Test@2026',
       username: process.env.SFTPGO_USER || 'aparna_rmc',
       password: process.env.SFTPGO_PASS || 'Rmc@Aparna#2026',
-      cameraUser: process.env.SFTPGO_CAMERA_USER || 'sarath',
+      cameraUser: process.env.SFTPGO_CAMERA_USER || 'demo',
       cameraPass: process.env.SFTPGO_CAMERA_PASS || 'Password@123',
       ftpPort: Number(process.env.SFTPGO_FTP_PORT) || 2121,
       sftpPort: Number(process.env.SFTPGO_SFTP_PORT) || 2222,
@@ -50,6 +52,10 @@ class FtpService {
       const [rows] = await pool.query('SELECT * FROM device_ftp_config WHERE id = "default" LIMIT 1');
       if (rows && rows.length > 0) {
         const row = rows[0];
+        const resolvedCamUser = (!row.camera_user || row.camera_user === 'sarath') ? 'demo' : row.camera_user;
+        if (row.camera_user === 'sarath') {
+          pool.query("UPDATE device_ftp_config SET camera_user = 'demo' WHERE id = 'default'").catch(() => {});
+        }
         this.config = {
           host: row.host || this.config.host,
           apiUrl: (row.api_url || this.config.apiUrl).replace(/\/+$/, ''),
@@ -57,7 +63,7 @@ class FtpService {
           adminPass: row.admin_password || this.config.adminPass,
           username: row.username || this.config.username,
           password: row.password || this.config.password,
-          cameraUser: row.camera_user || this.config.cameraUser,
+          cameraUser: resolvedCamUser,
           cameraPass: row.camera_password || this.config.cameraPass,
           ftpPort: Number(row.ftp_port) || this.config.ftpPort,
           sftpPort: Number(row.sftp_port) || this.config.sftpPort,
@@ -66,6 +72,8 @@ class FtpService {
         };
         console.log(`📡 FTP Service: Loaded persistent configuration from database [host: ${this.config.host}]`);
       }
+      // Ensure no legacy /Dharani remote_dir remains in ftp_configs
+      await pool.query("UPDATE ftp_configs SET remote_dir = '/' WHERE remote_dir = '/Dharani' OR remote_dir = 'Dharani'").catch(() => {});
     } catch (err) {
       console.warn('FTP Service: Could not read device_ftp_config from db, using defaults:', err.message);
     }
@@ -296,16 +304,30 @@ class FtpService {
   }
 
   // Ensure a plant's gate location folder exists (never creating camera subfolders inside Entry/Exit Gate)
-  async ensureCameraFolder({ plantId, plantName, location }) {
+  async ensureCameraFolder({ plantId, plantName, location, deviceId } = {}) {
+    let resolvedPlantId = plantId;
     let resolvedPlantName = plantName;
-    if (!resolvedPlantName && plantId) {
-      const [rows] = await pool.query('SELECT name, code FROM plants WHERE id = ? LIMIT 1', [plantId]).catch(() => [[]]);
+    let resolvedLocation = location;
+
+    if ((!resolvedPlantId || !resolvedLocation) && deviceId) {
+      const [camRows] = await pool.query(
+        'SELECT plant_id, location FROM camera_devices WHERE device_id = ? OR id = ? LIMIT 1',
+        [deviceId, deviceId]
+      ).catch(() => [[]]);
+      if (camRows && camRows.length > 0) {
+        if (!resolvedPlantId) resolvedPlantId = camRows[0].plant_id;
+        if (!resolvedLocation) resolvedLocation = camRows[0].location;
+      }
+    }
+
+    if (!resolvedPlantName && resolvedPlantId) {
+      const [rows] = await pool.query('SELECT name, code FROM plants WHERE id = ? LIMIT 1', [resolvedPlantId]).catch(() => [[]]);
       if (rows && rows.length > 0) {
         resolvedPlantName = rows[0].name || rows[0].code;
       }
     }
-    const plantFolder = sanitizeFolderName(resolvedPlantName || plantId || 'Plant 01 - Shamshabad Central');
-    const locationFolder = mapLocationToFolderName(location);
+    const plantFolder = sanitizeFolderName(resolvedPlantName || resolvedPlantId || 'Plant 01 - Shamshabad Central');
+    const locationFolder = mapLocationToFolderName(resolvedLocation);
     const fullPath = `/${plantFolder}/${locationFolder}`;
     await this.ensureDirectory(fullPath, this.config.cameraUser);
     return fullPath;
@@ -345,6 +367,7 @@ class FtpService {
     }
 
     console.log(`📁 FTP Service: Synced 2-level folders for ${results.length}/${plants.length} plants (${gateSynced} camera gate folder(s))`);
+    await this.deleteDirectoryIfEmpty('/Dharani', this.config.cameraUser).catch(() => false);
     return results;
   }
 
@@ -418,13 +441,13 @@ class FtpService {
     cameraName = 'Weighbridge Camera',
     cameraIp = null,
     gateType = null,
-    targetUser = 'sarath'
+    targetUser = null
   }) {
     if (!buffer || buffer.length === 0) {
       throw new Error('Image buffer is empty');
     }
 
-    const isCameraUser = !targetUser || targetUser.toLowerCase() === 'sarath' || targetUser === this.config.cameraUser;
+    const isCameraUser = !targetUser || targetUser.toLowerCase() === 'demo' || targetUser.toLowerCase() === 'sarath' || targetUser === this.config.cameraUser;
     const authUser = isCameraUser ? this.config.cameraUser : (targetUser || this.config.username);
     const authPass = isCameraUser ? this.config.cameraPass : this.config.password;
 
@@ -454,15 +477,15 @@ class FtpService {
       let camRows = [];
       if (cameraId) {
         [camRows] = await pool.query(
-          `SELECT c.device_id, c.name, c.location, c.plant_id, p.name AS plant_name
+          `SELECT c.device_id, c.name, c.location, c.plant_id, p.name AS plant_name, p.code AS plant_code
            FROM camera_devices c LEFT JOIN plants p ON p.id = c.plant_id
-           WHERE c.device_id = ? LIMIT 1`,
-          [cameraId]
+           WHERE c.device_id = ? OR c.id = ? LIMIT 1`,
+          [cameraId, cameraId]
         );
       }
       if ((!camRows || camRows.length === 0) && cameraIp) {
         [camRows] = await pool.query(
-          `SELECT c.device_id, c.name, c.location, c.plant_id, p.name AS plant_name
+          `SELECT c.device_id, c.name, c.location, c.plant_id, p.name AS plant_name, p.code AS plant_code
            FROM camera_devices c LEFT JOIN plants p ON p.id = c.plant_id
            WHERE c.ip_address = ? LIMIT 1`,
           [cameraIp]
@@ -470,7 +493,7 @@ class FtpService {
       }
       if ((!camRows || camRows.length === 0) && cameraName) {
         [camRows] = await pool.query(
-          `SELECT c.device_id, c.name, c.location, c.plant_id, p.name AS plant_name
+          `SELECT c.device_id, c.name, c.location, c.plant_id, p.name AS plant_name, p.code AS plant_code
            FROM camera_devices c LEFT JOIN plants p ON p.id = c.plant_id
            WHERE c.name = ? LIMIT 1`,
           [cameraName]
@@ -478,28 +501,31 @@ class FtpService {
       }
 
       if (camRows && camRows.length > 0) {
-        resolvedPlantName = camRows[0].plant_name || camRows[0].plant_id;
+        resolvedPlantName = camRows[0].plant_name || camRows[0].plant_code || camRows[0].plant_id;
         resolvedLocation = camRows[0].location || resolvedLocation;
         resolvedCameraName = camRows[0].name || camRows[0].device_id;
-      } else if (plantId) {
+      } else if (plantId && plantId !== 'all') {
         const [pRows] = await pool.query('SELECT name, code FROM plants WHERE id = ? LIMIT 1', [plantId]);
         if (pRows && pRows.length > 0) {
           resolvedPlantName = pRows[0].name || pRows[0].code;
+        }
+      }
+
+      // Final safeguard: never drop camera images into '/' or '/Dharani'; use default plant if unresolved
+      if (!resolvedPlantName) {
+        const [fallbackPlant] = await pool.query('SELECT id, code, name FROM plants ORDER BY code ASC LIMIT 1').catch(() => [[]]);
+        if (fallbackPlant && fallbackPlant.length > 0) {
+          resolvedPlantName = fallbackPlant[0].name || fallbackPlant[0].code || fallbackPlant[0].id;
         }
       }
     } catch (lookupErr) {
       console.warn('FTP Service: Camera/plant lookup fallback:', lookupErr.message);
     }
 
-    let remoteBase = '';
-    if (resolvedPlantName) {
-      const plantFolder = sanitizeFolderName(resolvedPlantName);
-      const locationFolder = mapLocationToFolderName(resolvedLocation || (cleanAngle === 'front' ? 'entry' : 'exit'));
-      remoteBase = `/${plantFolder}/${locationFolder}`;
-      await this.ensureDirectory(remoteBase, authUser);
-    } else {
-      remoteBase = isCameraUser ? '' : (this.config.remoteFolder || '/weighbridge').replace(/\/+$/, '');
-    }
+    const plantFolder = sanitizeFolderName(resolvedPlantName || 'Plant 01 - Shamshabad Central');
+    const locationFolder = mapLocationToFolderName(resolvedLocation || (cleanAngle === 'rear' || cleanAngle === 'exit' ? 'exit' : 'entry'));
+    const remoteBase = `/${plantFolder}/${locationFolder}`;
+    await this.ensureDirectory(remoteBase, authUser);
 
     const remotePath = `${remoteBase}/${finalFilename}`.replace(/\/+/g, '/');
 
@@ -604,6 +630,44 @@ class FtpService {
       throw new Error(`Failed moving FTP file ${srcPath} -> ${dstPath} (${res.status}): ${errText}`);
     }
     return true;
+  }
+
+  // Delete an empty directory in SFTPGo (used to keep legacy /Dharani removed)
+  async deleteDirectoryIfEmpty(remoteDirPath, targetUser = null) {
+    const authUser = targetUser || this.config.cameraUser;
+    const authPass = authUser === this.config.cameraUser ? this.config.cameraPass : this.config.password;
+    const token = await this.getUserToken(authUser, authPass);
+    const cleanPath = remoteDirPath.startsWith('/') ? remoteDirPath : `/${remoteDirPath}`;
+
+    const listRes = await fetch(
+      `${this.config.apiUrl}/user/dirs?path=${encodeURIComponent(cleanPath)}`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (!listRes.ok) return false;
+    const entries = await listRes.json().catch(() => null);
+    if (!Array.isArray(entries) || entries.length > 0) return false;
+
+    const delRes = await fetch(
+      `${this.config.apiUrl}/user/dirs?path=${encodeURIComponent(cleanPath)}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (delRes.ok) {
+      console.log(`🗑️ FTP Service: Removed legacy folder ${cleanPath}`);
+      return true;
+    }
+    return false;
+  }
+
+  // Start continuous background auto-routing so camera uploads land in /<Plant>/<Gate>/ immediately
+  startAutoRouter(intervalMs = 3000) {
+    if (this._routerTimer) return;
+    this._routerTimer = setInterval(() => {
+      this.routeIncomingCameraFiles({ maxFiles: 60 }).catch(() => {});
+    }, intervalMs);
+    if (typeof this._routerTimer.unref === 'function') {
+      this._routerTimer.unref();
+    }
+    console.log(`🔄 FTP Auto-Router: Active every ${Math.round(intervalMs / 1000)}s`);
   }
 
   // Resolve DB-backed 2-level camera FTP folders (/<Plant Name>/<Gate Folder>) scoped by optional plantId / cameraId / gateType
@@ -732,11 +796,16 @@ class FtpService {
       };
     }
 
-    // 2. ANPR cropped plate: Unkown_BR01CJ6440(CH1_2026_11_12_190118).jpg
+    // 2. ANPR cropped plate: Unkown_BR01CJ6440(CH1_2026_11_12_190118).jpg / Unknown_TN88F4089(...).jpg
     const plateMatch = filename.match(
-      /^un\w*?_([^(.]+)(?:\(([^_]+)_(\d{4})_(\d{2})_(\d{2})_(\d{2})(\d{2})(\d{2})\))?/i
+      /^unkn?ow?n_([^(.]+)(?:\(([^_]+)_(\d{4})_(\d{2})_(\d{2})_(\d{2})(\d{2})(\d{2})\))?/i
     );
-    if (plateMatch) {
+    const isNonPlateToken = (val) => {
+      const upper = String(val || '').trim().toUpperCase();
+      return !upper || /^(UNVERIFIED|UNKNOWN|UNKOWN|PENDING|CAPTURE|ENTRYGATE|EXITGATE|WEIGHBRIDGE|FRONT|BACK|TOP|CAM|IMG|SNAP)(?:[_-]|$)/.test(upper);
+    };
+
+    if (plateMatch && !isNonPlateToken(plateMatch[1])) {
       const clockMs = plateMatch[3]
         ? Date.UTC(
             Number(plateMatch[3]),
@@ -759,12 +828,13 @@ class FtpService {
       };
     }
 
-    // 3. Generic image uploaded into a plant gate folder (extract plate from filename if present)
+    // 3. Generic image uploaded into a plant gate folder (extract valid vehicle plate token if present)
     if (/\.(jpg|jpeg|png|webp)$/i.test(filename)) {
-      const regMatch = filename.toUpperCase().match(/\b([A-Z]{2}\d{1,2}[A-Z]{1,3}\d{3,4})\b/);
+      const regMatch = filename.toUpperCase().match(/(?:^|[^A-Z0-9])([A-Z]{2}\d{1,2}[A-Z]{1,3}\d{3,4})(?:[^A-Z0-9]|$)/);
+      const parsedPlate = regMatch && !isNonPlateToken(regMatch[1]) ? regMatch[1] : '';
       return {
         kind: 'uploaded_image',
-        plate: regMatch ? regMatch[1] : '',
+        plate: parsedPlate,
         channel: 'CAM',
         timestampIso: lastModified || new Date().toISOString(),
         clockMs: lastModified ? new Date(lastModified).getTime() : Date.now(),
@@ -806,28 +876,46 @@ class FtpService {
             : null;
 
         const token = await this.getUserToken(this.config.cameraUser, this.config.cameraPass);
-        const dirsRes = await fetch(`${this.config.apiUrl}/user/dirs?path=%2F`, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (!dirsRes.ok) return { moved: 0, remaining: 0 };
+        const incomingDirs = ['/', '/Dharani'];
+        const rootFiles = [];
+        let sawDharaniDir = false;
 
-        const entries = await dirsRes.json();
-        if (!Array.isArray(entries)) return { moved: 0, remaining: 0 };
+        for (const sourceDir of incomingDirs) {
+          const dirsRes = await fetch(`${this.config.apiUrl}/user/dirs?path=${encodeURIComponent(sourceDir)}`, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (!dirsRes.ok) continue;
+          if (sourceDir === '/Dharani') sawDharaniDir = true;
+          const entries = await dirsRes.json();
+          if (!Array.isArray(entries)) continue;
 
-        const rootFiles = entries.filter((item) => {
-          const isDir = item.type === 'dir' || (typeof item.mode === 'number' && (item.mode & 0x80000000) !== 0);
-          return !isDir && item.name;
-        });
+          for (const item of entries) {
+            const isDir = item.type === 'dir' || (typeof item.mode === 'number' && (item.mode & 0x80000000) !== 0);
+            if (!isDir && item.name) {
+              rootFiles.push({ ...item, sourceDir });
+            }
+          }
+        }
+        if (!rootFiles.length) {
+          if (sawDharaniDir) {
+            await this.deleteDirectoryIfEmpty('/Dharani', this.config.cameraUser).catch(() => false);
+          }
+          return { moved: 0, remaining: 0 };
+        }
 
-        // Index IP-prefixed detections first so companion Unkown_* plate files resolve accurately by timestamp
-        const ipDetections = [];
+        // Index IP-prefixed detections (both current batch & recent 2-min window) so companion Unkown_* plate files resolve accurately even across clock skew or consecutive polls
+        const nowMs = Date.now();
+        this._recentIpDetections = (this._recentIpDetections || []).filter((d) => nowMs - d.recordedAt <= 120_000);
+        const ipDetections = [...this._recentIpDetections];
         const candidates = [];
 
         for (const item of rootFiles) {
           const meta = this.parseCameraUploadMeta(item.name, item.last_modified);
           if (!meta) continue;
           if (meta.kind === 'ip_detection' && camerasByIp.has(meta.ip)) {
-            ipDetections.push({ ...meta, cam: camerasByIp.get(meta.ip) });
+            const det = { ...meta, cam: camerasByIp.get(meta.ip), recordedAt: nowMs };
+            ipDetections.push(det);
+            this._recentIpDetections.push(det);
           }
           candidates.push({ item, meta });
         }
@@ -839,9 +927,12 @@ class FtpService {
           if (meta.kind === 'ip_detection') {
             targetCam = camerasByIp.get(meta.ip) || null;
           } else if (meta.kind === 'anpr_plate') {
-            let bestDiff = 60_000; // Match full-frame camera detection within ±60s
+            let bestDiff = 90_000; // Match full-frame camera detection within ±90s (clockMs or SFTPGo modMs)
             for (const det of ipDetections) {
-              const diff = Math.abs(det.clockMs - meta.clockMs);
+              const diff = Math.min(
+                Math.abs((det.clockMs || 0) - (meta.clockMs || 0)),
+                Math.abs((det.modMs || 0) - (meta.modMs || 0))
+              );
               if (diff <= bestDiff) {
                 bestDiff = diff;
                 targetCam = det.cam;
@@ -850,11 +941,14 @@ class FtpService {
             if (!targetCam) {
               targetCam = fallbackAnprCam;
             }
+          } else if (meta.kind === 'uploaded_image') {
+            targetCam = fallbackAnprCam || cameras[0] || null;
           }
 
           if (targetCam) {
+            const srcPrefix = item.sourceDir === '/' ? '' : item.sourceDir;
             plannedMoves.push({
-              srcPath: `/${item.name}`,
+              srcPath: `${srcPrefix}/${item.name}`,
               dstPath: `${targetCam.folderPath}/${item.name}`,
               targetDir: targetCam.folderPath,
               modMs: meta.modMs || 0,
@@ -883,6 +977,10 @@ class FtpService {
           for (const out of outcomes) {
             if (out.status === 'fulfilled') moved++;
           }
+        }
+
+        if (sawDharaniDir) {
+          await this.deleteDirectoryIfEmpty('/Dharani', this.config.cameraUser).catch(() => false);
         }
 
         if (moved > 0) {

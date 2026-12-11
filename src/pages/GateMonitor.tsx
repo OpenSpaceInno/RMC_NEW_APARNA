@@ -13,7 +13,7 @@ import {
 import { LiveFeedViewer } from "@/components/gate/LiveFeedViewer";
 import { SimplePlateDisplay, FtpUploadRecord } from "@/components/gate/SimplePlateDisplay";
 import { useGateCameras } from "@/hooks/useGateCameras";
-import { api } from "@/lib/api";
+import { api, getAuthStorage } from "@/lib/api";
 import { toast } from "sonner";
 
 const GateMonitor = () => {
@@ -91,8 +91,13 @@ const GateMonitor = () => {
     if (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('data:')) {
       return url;
     }
-    const backendBase = (import.meta.env.VITE_API_URL || (import.meta.env.DEV ? 'http://localhost:3001/api' : '/api')).replace(/\/api$/, '');
-    return `${backendBase}${url.startsWith('/') ? '' : '/'}${url}`;
+    const backendBase = (import.meta.env.VITE_API_URL || '/api').replace(/\/api$/, '');
+    const full = `${backendBase}${url.startsWith('/') ? '' : '/'}${url}`;
+    const token = getAuthStorage()?.getItem('rmc_auth_token');
+    if (token && full.includes('/api/') && !full.includes('token=')) {
+      return `${full}${full.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`;
+    }
+    return full;
   };
 
   // Reset scoped evidence display when switching plants or cameras
@@ -109,10 +114,9 @@ const GateMonitor = () => {
 
     try {
       if (isManual) setIsCheckingFtp(true);
-      const scopedCameraId = selectedCameraId !== 'all' ? selectedCameraId : undefined;
       const res = await api.getLatestFtpPlate({
         plantId: effectivePlantId,
-        cameraId: scopedCameraId,
+        gateType: 'entry',
       });
 
       if (res && res.success && res.filename) {
@@ -126,6 +130,8 @@ const GateMonitor = () => {
           if (res.plate) {
             setDetectedPlate(res.plate);
             setDetectedConfidence(0.98);
+          } else if (isNew) {
+            setDetectedPlate("");
           }
           if (fullImg) {
             setCapturedFrameUrl(fullImg);

@@ -626,7 +626,7 @@ export class SapConnectorService {
     const department = dbUser?.department || userData.department || 'Weighbridge Operations';
     const shift = dbUser?.shift || userData.shift || 'Morning Shift (06:00 - 14:00)';
 
-    const isAuthorized = roleId === 'admin' || roleId === 'weighbridge_operator' || roleId === 'gate_operator';
+    const isAuthorized = roleId === 'super_admin' || roleId === 'admin' || roleId === 'weighbridge_operator';
 
     const rfcResponse = {
       success: true,

@@ -5,14 +5,17 @@ const router = express.Router();
 
 export const formatAudit = (row) => ({
   id: row.id,
-  timestamp: row.timestamp,
+  timestamp: row.timestamp || row.created_at,
   module: row.module,
   action: row.action,
   entityId: row.entity_id,
   entityType: row.entity_type,
-  performedBy: typeof row.performed_by === 'string' ? JSON.parse(row.performed_by) : row.performed_by,
+  performedBy: typeof row.performed_by === 'string' ? JSON.parse(row.performed_by || '{}') : (row.performed_by || {}),
   details: row.details,
-  severity: row.severity,
+  severity: row.severity || 'info',
+  userId: row.user_id || null,
+  userName: row.user_name || null,
+  status: row.status || 'SUCCESS',
   previousState: typeof row.previous_state === 'string' ? JSON.parse(row.previous_state) : row.previous_state,
   newState: typeof row.new_state === 'string' ? JSON.parse(row.new_state) : row.new_state,
   metadata: typeof row.metadata === 'string' ? JSON.parse(row.metadata) : row.metadata

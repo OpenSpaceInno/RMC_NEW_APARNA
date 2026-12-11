@@ -1,35 +1,12 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
-import { api } from '@/lib/api';
+import { api, getAuthStorage } from '@/lib/api';
 import type { User, Role, DemoUser, LoginCredentials } from '@/types/auth';
 import { Plant, DEFAULT_PLANTS } from '@/types/plant';
 import { toast } from 'sonner';
 
-interface AuthContextType {
-  user: User | null;
-  role: Role | null;
-  token: string | null;
-  isAuthenticated: boolean;
-  isSuperAdmin: boolean;
-  isPlantUser: boolean;
-  isLoading: boolean;
-  demoUsers: DemoUser[];
-  roles: Role[];
-  plants: Plant[];
-  activePlant: Plant;
-  switchPlant: (plantId: string) => void;
-  refreshPlants: () => Promise<void>;
-  login: (credentials: LoginCredentials) => Promise<boolean>;
-  switchRole: (roleId: string) => Promise<boolean>;
-  logout: () => void;
-  hasAccess: (path: string) => boolean;
-  hasPermission: (permission: string) => boolean;
-  refreshUserData: () => Promise<void>;
-}
-
-const AuthContext = createContext<AuthContextType | undefined>(undefined);
-
 const AUTH_USER_KEY = 'rmc_auth_user';
 const AUTH_TOKEN_KEY = 'rmc_auth_token';
+const AUTH_ROLE_KEY = 'rmc_auth_role';
 const AUTH_PLANT_KEY = 'rmc_active_plant';
 
 export const ALL_PLANTS_OPTION: Plant = {
@@ -42,74 +19,104 @@ export const ALL_PLANTS_OPTION: Plant = {
   status: 'active',
 };
 
-// Fallback initial Super Admin role
-const DEFAULT_ADMIN_ROLE: Role = {
-  id: 'super_admin',
-  name: 'Super Admin',
-  description: 'Global enterprise control over all plants, Gate Monitor, Weighbridge, Plant Management, User Management, and Device Configuration',
-  color: '#8b5cf6',
-  modules: ['/gate-monitor', '/weighbridge', '/plants', '/users', '/device-config', '*'],
-  permissions: ['*'],
-  isSystem: true,
-};
+// Exported RBAC Helper Functions
+export function isSuperAdminRole(user: User | null | undefined, role?: Role | null): boolean {
+  const roleId = String(role?.id || user?.roleId || user?.role?.id || '').toLowerCase();
+  const perms = role?.permissions || user?.role?.permissions || [];
+  return roleId === 'super_admin' || roleId === 'superadmin' || perms.includes('all:manage') || perms.includes('*');
+}
 
-const DEFAULT_ADMIN_USER: User = {
-  id: 'USR-SUPER-001',
-  username: 'superadmin',
-  name: 'Super Admin',
-  email: 'superadmin@aparnarmc.com',
-  roleId: 'super_admin',
-  roleName: 'Super Admin',
-  roleColor: '#8b5cf6',
-  department: 'Corporate Administration',
-  shift: 'All Shifts',
-  status: 'active',
-  plantId: 'all',
-  plantName: 'All Plants (Super Admin)',
-  role: DEFAULT_ADMIN_ROLE,
-};
+export function hasAllPlantsRole(user: User | null | undefined, role?: Role | null): boolean {
+  if (isSuperAdminRole(user, role)) return true;
+  const roleId = String(role?.id || user?.roleId || user?.role?.id || '').toLowerCase();
+  return roleId === 'admin' || user?.plantId === 'all';
+}
 
-export const DEFAULT_WEIGHBRIDGE_USER: User = {
-  id: 'usr_weighbridge',
-  username: 'weigh_op',
-  name: 'Ramesh Kulkarni (Weighbridge In-charge)',
-  email: 'weighbridge@aparna-rmc.com',
-  roleId: 'weighbridge_operator',
-  roleName: 'Weighbridge In-charge / Operator',
-  roleColor: '#10b981',
-  department: 'Weighbridge Terminal',
-  shift: 'General (08:00 - 18:00)',
-  status: 'active',
-  plantId: 'PL01',
-  plantName: 'Plant 01 • Shamshabad Central',
-  role: {
-    id: 'weighbridge_operator',
-    name: 'Weighbridge In-charge / Operator',
-    description: 'Operational terminal access: Gate Monitor and Weighbridge live feeds and tare/gross capture',
-    color: '#10b981',
-    modules: ['/gate-monitor', '/weighbridge', '/'],
-    permissions: ['weighbridge:capture', 'gate:read'],
-    isSystem: true,
-  },
-};
+export function hasPermission(role: Role | null | undefined, perm: string, user?: User | null): boolean {
+  if (isSuperAdminRole(user, role)) return true;
+  const perms = role?.permissions || user?.role?.permissions || [];
+  return perms.includes(perm);
+}
+
+export function canUserPrintImages(user: User | null | undefined, role?: Role | null): boolean {
+  if (isSuperAdminRole(user, role)) return true;
+  if (user?.allowPrintImages) return true;
+  return hasPermission(role, 'weighbridge:print_images', user);
+}
+
+export function canAccessRoute(role: Role | null | undefined, path: string, user?: User | null): boolean {
+  if (isSuperAdminRole(user, role)) return true;
+  const modules = role?.modules || user?.role?.modules || [];
+  if (modules.includes('*')) return true;
+
+  // Normalize settings aliases
+  if (path === '/company-settings' || path === '/settings') {
+    return modules.includes('/settings') || modules.includes('/company-settings');
+  }
+  if (path === '/dashboard' || path === '/') {
+    return modules.includes('/') || modules.includes('/dashboard');
+  }
+  return modules.includes(path);
+}
+
+interface AuthContextType {
+  user: User | null;
+  role: Role | null;
+  token: string | null;
+  isAuthenticated: boolean;
+  isSuperAdmin: boolean;
+  hasAllPlantsAccess: boolean;
+  isPlantUser: boolean;
+  isLoading: boolean;
+  demoUsers: DemoUser[];
+  roles: Role[];
+  plants: Plant[];
+  activePlant: Plant;
+  switchPlant: (plantId: string) => void;
+  refreshPlants: () => Promise<void>;
+  login: (credentials: LoginCredentials) => Promise<boolean>;
+  switchRole: (roleId: string) => Promise<boolean>;
+  logout: () => void;
+  reloadSession: () => Promise<void>;
+  refreshUserData: () => Promise<void>;
+  hasAccess: (path: string) => boolean;
+  canAccessRoute: (path: string) => boolean;
+  hasPermission: (permission: string) => boolean;
+}
+
+const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<User | null>(() => {
     try {
-      const stored = localStorage.getItem(AUTH_USER_KEY);
+      const storage = getAuthStorage();
+      const stored = storage?.getItem(AUTH_USER_KEY);
       if (stored) return JSON.parse(stored);
-    } catch (e) {
-      console.error('Failed to parse cached user:', e);
+    } catch {
+      // ignore
     }
-    // Default to admin for seamless first load
-    return DEFAULT_ADMIN_USER;
+    return null;
+  });
+
+  const [role, setRole] = useState<Role | null>(() => {
+    try {
+      const storage = getAuthStorage();
+      const storedRole = storage?.getItem(AUTH_ROLE_KEY);
+      if (storedRole) return JSON.parse(storedRole);
+      const storedUser = storage?.getItem(AUTH_USER_KEY);
+      if (storedUser) return JSON.parse(storedUser)?.role || null;
+    } catch {
+      // ignore
+    }
+    return null;
   });
 
   const [token, setToken] = useState<string | null>(() => {
     try {
-      return localStorage.getItem(AUTH_TOKEN_KEY) || 'demo_token_admin';
-    } catch (e) {
-      return 'demo_token_admin';
+      const storage = getAuthStorage();
+      return storage?.getItem(AUTH_TOKEN_KEY) || null;
+    } catch {
+      return null;
     }
   });
 
@@ -118,324 +125,274 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [plants, setPlants] = useState<Plant[]>([]);
   const [activePlant, setActivePlant] = useState<Plant>(() => {
     try {
-      const storedUser = localStorage.getItem(AUTH_USER_KEY);
-      const parsedUser = storedUser ? JSON.parse(storedUser) : null;
-      const storedPlant = localStorage.getItem(AUTH_PLANT_KEY);
-      if (storedPlant) {
-        const parsedPlant = JSON.parse(storedPlant);
-        if (parsedUser && parsedUser.plantId && parsedUser.plantId !== 'all' && parsedPlant.id === 'all') {
-          return DEFAULT_PLANTS[0];
-        }
-        return parsedPlant;
-      }
-    } catch (e) {}
+      const storage = getAuthStorage();
+      const storedPlant = storage?.getItem(AUTH_PLANT_KEY);
+      if (storedPlant) return JSON.parse(storedPlant);
+    } catch {
+      // ignore
+    }
     return ALL_PLANTS_OPTION;
   });
   const [isLoading, setIsLoading] = useState<boolean>(false);
 
-  // Sync token and user to localStorage
-  const saveAuthSession = (newUser: User | null, newToken: string | null) => {
+  const saveAuthSession = useCallback((newUser: User | null, newToken: string | null, newRole?: Role | null) => {
+    const storage = getAuthStorage();
     if (newUser && newToken) {
-      localStorage.setItem(AUTH_USER_KEY, JSON.stringify(newUser));
-      localStorage.setItem(AUTH_TOKEN_KEY, newToken);
-      setUser(newUser);
+      const resolvedRole = newRole || newUser.role || null;
+      const mergedUser = resolvedRole ? { ...newUser, role: resolvedRole } : newUser;
+      storage?.setItem(AUTH_USER_KEY, JSON.stringify(mergedUser));
+      storage?.setItem(AUTH_TOKEN_KEY, newToken);
+      if (resolvedRole) {
+        storage?.setItem(AUTH_ROLE_KEY, JSON.stringify(resolvedRole));
+      }
+      setUser(mergedUser);
+      setRole(resolvedRole);
       setToken(newToken);
     } else {
-      localStorage.removeItem(AUTH_USER_KEY);
-      localStorage.removeItem(AUTH_TOKEN_KEY);
+      storage?.removeItem(AUTH_USER_KEY);
+      storage?.removeItem(AUTH_TOKEN_KEY);
+      storage?.removeItem(AUTH_ROLE_KEY);
+      storage?.removeItem(AUTH_PLANT_KEY);
       setUser(null);
+      setRole(null);
       setToken(null);
     }
-  };
+  }, []);
+
+  const reloadSession = useCallback(async () => {
+    const storage = getAuthStorage();
+    const currentToken = storage?.getItem(AUTH_TOKEN_KEY);
+    if (!currentToken) return;
+    try {
+      const data = await api.getCurrentUser();
+      if (data && data.user) {
+        saveAuthSession(data.user, currentToken, data.role || data.user.role);
+      }
+    } catch (err) {
+      console.warn('Could not reload session:', err);
+    }
+  }, [saveAuthSession]);
+
+  // Listen to live permission refresh & session expiration events
+  useEffect(() => {
+    const handleRefresh = () => {
+      reloadSession();
+    };
+    const handleExpired = () => {
+      saveAuthSession(null, null, null);
+    };
+    window.addEventListener('rmc_auth_refresh', handleRefresh);
+    window.addEventListener('rmc_auth_expired', handleExpired);
+    return () => {
+      window.removeEventListener('rmc_auth_refresh', handleRefresh);
+      window.removeEventListener('rmc_auth_expired', handleExpired);
+    };
+  }, [reloadSession, saveAuthSession]);
 
   const refreshPlants = useCallback(async () => {
+    if (!token) return;
     try {
       const plantsData = await api.getPlants();
       if (Array.isArray(plantsData) && plantsData.length > 0) {
         setPlants(plantsData);
-        if (activePlant.id === 'all') {
-          return;
-        }
-        const found = plantsData.find(p => p.id === activePlant.id);
-        if (found) {
-          setActivePlant(found);
-          localStorage.setItem(AUTH_PLANT_KEY, JSON.stringify(found));
+        if (activePlant.id !== 'all') {
+          const found = plantsData.find((p) => p.id === activePlant.id);
+          if (found) {
+            setActivePlant(found);
+            getAuthStorage()?.setItem(AUTH_PLANT_KEY, JSON.stringify(found));
+          }
         }
       }
-    } catch (e) {
-      console.warn('Could not refresh plants from API, using cached state:', e);
+    } catch {
+      // ignore
     }
-  }, [activePlant.id]);
+  }, [activePlant.id, token]);
 
   const switchPlant = useCallback(async (plantId: string) => {
+    const storage = getAuthStorage();
     if (plantId === 'all') {
       setActivePlant(ALL_PLANTS_OPTION);
-      localStorage.setItem(AUTH_PLANT_KEY, JSON.stringify(ALL_PLANTS_OPTION));
-      toast.success(`Plant Filter Switched`, {
-        description: `Now viewing All Plants`,
-      });
+      storage?.setItem(AUTH_PLANT_KEY, JSON.stringify(ALL_PLANTS_OPTION));
+      toast.success('Plant Filter Switched', { description: 'Now viewing All Plants' });
       return;
     }
-    let target = plants.find(p => p.id === plantId || p.code === plantId);
-    if (!target) {
+    let target = plants.find((p) => p.id === plantId || p.code === plantId);
+    if (!target && token) {
       try {
         const fresh = await api.getPlants();
         if (Array.isArray(fresh) && fresh.length > 0) {
           setPlants(fresh);
-          target = fresh.find(p => p.id === plantId || p.code === plantId);
+          target = fresh.find((p) => p.id === plantId || p.code === plantId);
         }
-      } catch (err) {}
+      } catch {
+        // ignore
+      }
     }
-    const effectivePlant: Plant = target || {
-      id: plantId,
-      code: plantId,
-      name: `Plant ${plantId}`,
-      location: 'Plant Terminal',
-      city: 'Hyderabad',
-      capacityPerHour: 120,
-      contactPerson: 'Operations Lead',
-      contactPhone: '+91 98490 00000',
-      contactEmail: 'operations@aparna-rmc.com',
-      status: 'active'
-    };
+    const effectivePlant: Plant = target || DEFAULT_PLANTS[0];
     setActivePlant(effectivePlant);
-    localStorage.setItem(AUTH_PLANT_KEY, JSON.stringify(effectivePlant));
-    toast.success(`Plant Terminal Switched`, {
-      description: `Now monitoring ${effectivePlant.name} (${effectivePlant.code})`,
+    storage?.setItem(AUTH_PLANT_KEY, JSON.stringify(effectivePlant));
+    toast.success('Plant Terminal Switched', {
+      description: `Now monitoring ${effectivePlant.name}`,
     });
-  }, [plants]);
+  }, [plants, token]);
 
-  // Fetch demo users, roles & plants on load
+  // Verify existing session and load roles/plants when authenticated
   useEffect(() => {
     let mounted = true;
-    async function loadInitialData() {
+    async function initSession() {
+      if (!token) {
+        try {
+          const [demosRes, plantsRes] = await Promise.allSettled([
+            api.getDemoUsers(),
+            api.getPlants(),
+          ]);
+          if (mounted && demosRes.status === 'fulfilled' && Array.isArray(demosRes.value)) {
+            setDemoUsers(demosRes.value);
+          }
+          if (mounted && plantsRes.status === 'fulfilled' && Array.isArray(plantsRes.value)) {
+            setPlants(plantsRes.value);
+          }
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      setIsLoading(true);
       try {
-        const [demoData, rolesData, plantsData] = await Promise.allSettled([
-          api.getDemoUsers(),
+        const [meRes, rolesRes, plantsRes] = await Promise.allSettled([
+          api.getCurrentUser(),
           api.getRoles(),
           api.getPlants(),
         ]);
 
-        if (mounted) {
-          const allowedRoles = ['super_admin', 'plant_user', 'admin', 'weighbridge_operator'];
-          if (demoData.status === 'fulfilled' && Array.isArray(demoData.value)) {
-            const filteredDemos = demoData.value.filter(u => allowedRoles.includes(u.roleId));
-            setDemoUsers(filteredDemos);
-          }
-          if (rolesData.status === 'fulfilled' && Array.isArray(rolesData.value)) {
-            setRoles(rolesData.value);
-          }
-          if (plantsData.status === 'fulfilled' && Array.isArray(plantsData.value) && plantsData.value.length > 0) {
-            setPlants(plantsData.value);
-            if (user?.plantId && user.plantId !== 'all') {
-              const assigned = plantsData.value.find(p => p.id === user.plantId) || plantsData.value[0];
+        if (!mounted) return;
+        if (meRes.status === 'fulfilled' && meRes.value?.user) {
+          saveAuthSession(meRes.value.user, token, meRes.value.role || meRes.value.user.role);
+        }
+        if (rolesRes.status === 'fulfilled' && Array.isArray(rolesRes.value)) {
+          setRoles(rolesRes.value);
+        }
+        if (plantsRes.status === 'fulfilled' && Array.isArray(plantsRes.value)) {
+          setPlants(plantsRes.value);
+          const resolvedUser = meRes.status === 'fulfilled' && meRes.value?.user ? meRes.value.user : user;
+          const resolvedRole = meRes.status === 'fulfilled' && meRes.value?.role ? meRes.value.role : role;
+          if (resolvedUser && !hasAllPlantsRole(resolvedUser, resolvedRole) && plantsRes.value.length > 0) {
+            const assigned = plantsRes.value.find((p) => p.id === resolvedUser.plantId) || plantsRes.value[0];
+            if (assigned) {
               setActivePlant(assigned);
-              localStorage.setItem(AUTH_PLANT_KEY, JSON.stringify(assigned));
-            } else if (activePlant.id === 'all') {
-              setActivePlant(ALL_PLANTS_OPTION);
-              localStorage.setItem(AUTH_PLANT_KEY, JSON.stringify(ALL_PLANTS_OPTION));
-            } else {
-              const current = plantsData.value.find(p => p.id === activePlant.id) || ALL_PLANTS_OPTION;
-              setActivePlant(current);
-              localStorage.setItem(AUTH_PLANT_KEY, JSON.stringify(current));
+              getAuthStorage()?.setItem(AUTH_PLANT_KEY, JSON.stringify(assigned));
             }
           }
         }
-      } catch (err) {
-        console.warn('Could not fetch initial roles or demo users from API:', err);
       } finally {
         if (mounted) setIsLoading(false);
       }
     }
-    loadInitialData();
+    initSession();
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [token, saveAuthSession]);
 
-  const refreshUserData = useCallback(async () => {
-    try {
-      const res = await api.getMe();
-      const userProfile = res?.user || ((res as any)?.id ? (res as any) : null);
-      if (userProfile) {
-        saveAuthSession(userProfile, token || 'demo_token');
-      }
-    } catch (err) {
-      console.warn('Failed to refresh user profile:', err);
-    }
-  }, [token]);
-
-  // Login with credentials or roleId
   const login = async (credentials: LoginCredentials): Promise<boolean> => {
     setIsLoading(true);
     try {
-      const res = await api.login(credentials);
-      if (res?.success && res.user) {
-        const isGlobal =
-          res.user.roleId === 'super_admin' ||
-          (res.user.roleId === 'admin' && (!res.user.plantId || res.user.plantId === 'all'));
+      const response = await api.login(credentials);
+      if (response && response.success && response.user && response.token) {
+        const resolvedRole = response.role || response.user.role || null;
+        saveAuthSession(response.user, response.token, resolvedRole);
 
-        if (isGlobal) {
-          res.user.plantId = 'all';
-          res.user.plantName = 'All Plants (Super Admin)';
-          const targetPlant =
-            credentials.plantId && credentials.plantId !== 'all'
-              ? (plants.find(p => p.id === credentials.plantId) || ALL_PLANTS_OPTION)
-              : ALL_PLANTS_OPTION;
+        if (!hasAllPlantsRole(response.user, resolvedRole)) {
+          const targetPlant = plants.find((p) => p.id === response.user.plantId) || DEFAULT_PLANTS[0];
           setActivePlant(targetPlant);
-          localStorage.setItem(AUTH_PLANT_KEY, JSON.stringify(targetPlant));
+          getAuthStorage()?.setItem(AUTH_PLANT_KEY, JSON.stringify(targetPlant));
         } else {
-          // Bind Plant User / Weighbridge Operator strictly to their assigned plant
-          const designatedPlantId = res.user.plantId || credentials.plantId || 'PL01';
-          const match = plants.find(p => p.id === designatedPlantId) || plants[0];
-          if (match) {
-            setActivePlant(match);
-            localStorage.setItem(AUTH_PLANT_KEY, JSON.stringify(match));
-            res.user.plantId = match.id;
-            res.user.plantName = match.name;
-          }
+          setActivePlant(ALL_PLANTS_OPTION);
+          getAuthStorage()?.setItem(AUTH_PLANT_KEY, JSON.stringify(ALL_PLANTS_OPTION));
         }
 
-        saveAuthSession(res.user, res.token);
-        toast.success(`Welcome, ${res.user.name}!`, {
-          description: isGlobal
-            ? 'Global Terminal: All Plants Access Enabled'
-            : `Operating Terminal: ${res.user.plantName || activePlant.name}`,
+        toast.success(`Authenticated: ${response.user.name}`, {
+          description: `Logged in as ${resolvedRole?.name || response.user.roleName}`,
         });
         return true;
-      } else {
-        const errorMsg = res?.message || 'Invalid login details';
-        toast.error(errorMsg);
-        throw new Error(errorMsg);
       }
-    } catch (err: any) {
-      console.error('Login error:', err);
-      toast.error(err?.message || 'Invalid login details');
-      throw err;
+      return false;
+    } catch (error: any) {
+      toast.error('Authentication Failed', {
+        description: error.message || 'Invalid credentials or inactive account',
+      });
+      return false;
     } finally {
       setIsLoading(false);
     }
   };
 
-  // One-click switch role
   const switchRole = async (roleId: string): Promise<boolean> => {
     return login({ roleId });
   };
 
-  // Logout
-  const logout = () => {
-    saveAuthSession(null, null);
-    toast.info('Logged out', {
-      description: 'You have been signed out of Aparna RMC operations',
+  const logout = useCallback(() => {
+    const currentToken = getAuthStorage()?.getItem(AUTH_TOKEN_KEY);
+    // 1. Clear session synchronously FIRST
+    saveAuthSession(null, null, null);
+
+    // 2. Abort/notify backend logout with short timeout
+    if (currentToken) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 1500);
+      api.logoutSession(controller.signal).catch(() => {}).finally(() => clearTimeout(timeout));
+    }
+
+    toast.info('Signed Out', {
+      description: 'Terminal session cleared.',
     });
-  };
+  }, [saveAuthSession]);
 
-  const isSuperAdmin = Boolean(
-    user &&
-      (user.roleId === 'super_admin' ||
-        (user.roleId === 'admin' && (!user.plantId || user.plantId === 'all')))
-  );
-  const isPlantUser = Boolean(
-    user &&
-      (user.roleId === 'plant_user' ||
-        (user.roleId === 'admin' && user.plantId && user.plantId !== 'all'))
+  const isSuperAdmin = isSuperAdminRole(user, role);
+  const hasAllPlantsAccess = hasAllPlantsRole(user, role);
+  const isPlantUser = !hasAllPlantsAccess && user?.roleId !== 'super_admin' && user?.roleId !== 'admin';
+
+  const checkRouteAccess = useCallback(
+    (path: string): boolean => canAccessRoute(role, path, user),
+    [role, user]
   );
 
-  // Keep activePlant strictly locked to user's assigned plant for non-Super-Admin users
-  useEffect(() => {
-    if (!user || isSuperAdmin) return;
-    if (user.plantId && user.plantId !== 'all' && activePlant.id !== user.plantId) {
-      const match = plants.find(p => p.id === user.plantId);
-      if (match) {
-        setActivePlant(match);
-        localStorage.setItem(AUTH_PLANT_KEY, JSON.stringify(match));
-      }
-    }
-  }, [user, isSuperAdmin, plants, activePlant.id]);
+  const checkPermission = useCallback(
+    (perm: string): boolean => hasPermission(role, perm, user),
+    [role, user]
+  );
 
-  // Check if current user has access to a given route URL
-  const hasAccess = useCallback((path: string): boolean => {
-    if (!user) return false;
-    const userRole = user.role;
-    const roleId = user.roleId || userRole?.id;
-
-    // 1. Super Admin (or legacy global admin with plantId === 'all') has full access
-    if (isSuperAdmin) {
-      return true;
-    }
-
-    // 2. Plant User: strictly allowed Gate Monitor, Weighbridge, and User Management of their own plant ONLY
-    if (roleId === 'plant_user' || isPlantUser) {
-      return (
-        path === '/' ||
-        path === '/gate-monitor' ||
-        path === '/weighbridge' ||
-        path === '/users'
-      );
-    }
-
-    // 3. Weighbridge Role: strictly allowed ONLY Gate Monitor and Weighbridge (NO Device Config, NO Plants, NO Users)
-    if (roleId === 'weighbridge_operator' || roleId === 'weighbridge') {
-      return path === '/gate-monitor' || path === '/weighbridge' || path === '/';
-    }
-
-    if (userRole?.modules?.includes('*')) {
-      return true;
-    }
-
-    if (!userRole?.modules || !Array.isArray(userRole.modules)) {
-      return false;
-    }
-
-    const modules = userRole.modules;
-
-    // Exact root match
-    if (path === '/') {
-      return modules.includes('/');
-    }
-
-    // Match exact path or subpath
-    return modules.some((m) => {
-      if (m === '*') return true;
-      if (m === path) return true;
-      if (m !== '/' && path.startsWith(m)) return true;
-      return false;
-    });
-  }, [user, isSuperAdmin, isPlantUser]);
-
-  // Check specific permission
-  const hasPermission = useCallback((permission: string): boolean => {
-    if (!user) return false;
-    const userRole = user.role;
-    if (isSuperAdmin || userRole?.permissions?.includes('*')) {
-      return true;
-    }
-    return userRole?.permissions?.includes(permission) || false;
-  }, [user, isSuperAdmin]);
-
-  const value: AuthContextType = {
-    user,
-    role: user?.role || null,
-    token,
-    isAuthenticated: !!user,
-    isSuperAdmin,
-    isPlantUser,
-    isLoading,
-    demoUsers,
-    roles,
-    plants,
-    activePlant,
-    switchPlant,
-    refreshPlants,
-    login,
-    switchRole,
-    logout,
-    hasAccess,
-    hasPermission,
-    refreshUserData,
-  };
-
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+  return (
+    <AuthContext.Provider
+      value={{
+        user,
+        role,
+        token,
+        isAuthenticated: Boolean(user && token),
+        isSuperAdmin,
+        hasAllPlantsAccess,
+        isPlantUser,
+        isLoading,
+        demoUsers,
+        roles,
+        plants,
+        activePlant,
+        switchPlant,
+        refreshPlants,
+        login,
+        switchRole,
+        logout,
+        reloadSession,
+        refreshUserData: reloadSession,
+        hasAccess: checkRouteAccess,
+        canAccessRoute: checkRouteAccess,
+        hasPermission: checkPermission,
+      }}
+    >
+      {children}
+    </AuthContext.Provider>
+  );
 };
 
 export const useAuth = () => {

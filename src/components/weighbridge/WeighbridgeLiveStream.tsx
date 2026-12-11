@@ -50,6 +50,8 @@ export interface CameraSource {
   resolution: string;
   defaultAngle: Evidence['angle'];
   plateSample: string;
+  plantId?: string;
+  location?: string;
 }
 
 export const AVAILABLE_CAMERAS: CameraSource[] = [
@@ -158,6 +160,8 @@ export function WeighbridgeLiveStream({
                 resolution: '1080P FHD (1920x1080)',
                 defaultAngle,
                 plateSample,
+                plantId: c.plant_id,
+                location: c.location || (defaultAngle === 'rear' ? 'exit' : 'entry'),
               };
             })
           );
@@ -644,13 +648,17 @@ export function WeighbridgeLiveStream({
     onEvidenceCaptured?.(newEvidence);
     toast.success(`Captured ${cam.name} (${cam.defaultAngle.toUpperCase()} view)! Uploading to FTP...`);
 
-    // Upload to remote SFTPGo FTP location
+    // Upload to remote SFTPGo FTP location (scoped to camera's Plant -> Entry Gate / Exit Gate)
     api.uploadToFtp({
       image: dataUrl,
       vehicleRegNo: vehicleRegNo || 'WB_VEH',
       angle: cam.defaultAngle,
       weight: currentWeight.weight,
+      cameraId: cam.id,
+      plantId: cam.plantId,
       cameraName: cam.name,
+      cameraIp: cam.ip,
+      gateType: cam.location || (cam.defaultAngle === 'rear' ? 'exit' : 'entry'),
     }).then(ftpRes => {
       if (ftpRes?.success) {
         toast.success(`Stored on FTP! ${ftpRes.remotePath}`, {
@@ -736,7 +744,11 @@ export function WeighbridgeLiveStream({
           vehicleRegNo: vehicleRegNo || 'WB_VEH',
           angle: cam.defaultAngle,
           weight: currentWeight.weight,
+          cameraId: cam.id,
+          plantId: cam.plantId,
           cameraName: cam.name,
+          cameraIp: cam.ip,
+          gateType: cam.location || (cam.defaultAngle === 'rear' ? 'exit' : 'entry'),
         }).catch(e => console.warn('FTP upload warning:', e))
       );
     });

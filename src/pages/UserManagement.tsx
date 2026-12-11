@@ -1,33 +1,16 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { api } from '@/lib/api';
 import { useAuth } from '@/contexts/AuthContext';
 import type { User, Role } from '@/types/auth';
-import { 
-  Users, 
-  UserPlus, 
-  Search, 
-  Filter, 
-  ShieldCheck, 
-  CheckCircle2, 
-  XCircle, 
-  AlertCircle, 
-  Edit3, 
-  Trash2, 
-  RefreshCw, 
-  Phone, 
-  Mail, 
-  Building2, 
-  Clock, 
-  Key,
-  KeyRound,
-  Factory
-} from 'lucide-react';
-import { Plant, DEFAULT_PLANTS } from '@/types/plant';
+import type { Plant } from '@/types/plant';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Switch } from '@/components/ui/switch';
+import { Checkbox } from '@/components/ui/checkbox';
 import {
   Dialog,
   DialogContent,
@@ -51,827 +34,786 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
+import {
+  Users,
+  ShieldCheck,
+  History,
+  UserPlus,
+  Plus,
+  Edit3,
+  Trash2,
+  RefreshCw,
+  Search,
+  Database,
+  ShieldAlert,
+  Factory,
+} from 'lucide-react';
 import { toast } from 'sonner';
 
+export const AVAILABLE_MODULES = [
+  { path: '/', label: 'Dashboard / Home' },
+  { path: '/weighbridge', label: 'Weighbridge' },
+  { path: '/reports', label: 'Reports' },
+  { path: '/plants', label: 'Plant Management' },
+  { path: '/device-config', label: 'Device Configuration' },
+  { path: '/settings', label: 'Company & Settings' },
+  { path: '/users', label: 'User & Role Security' },
+];
+
+export const AVAILABLE_PERMISSIONS = [
+  { id: 'all:manage', label: 'Super Admin Full Access (all:manage)', superOnly: true },
+  { id: 'rbac:tab_users', label: 'RBAC: Personnel Tab' },
+  { id: 'rbac:tab_roles', label: 'RBAC: Security Matrix Tab' },
+  { id: 'rbac:tab_audit', label: 'RBAC: Audit Trail Tab' },
+  { id: 'rbac:refresh', label: 'RBAC: Refresh Data' },
+  { id: 'users:create', label: 'Users: Create User' },
+  { id: 'users:edit', label: 'Users: Edit / Toggle Status' },
+  { id: 'users:delete', label: 'Users: Delete User' },
+  { id: 'users:print_images_control', label: 'Users: Print Images Toggle' },
+  { id: 'roles:create', label: 'Roles: Create Custom Role' },
+  { id: 'roles:edit', label: 'Roles: Edit Role Matrix' },
+  { id: 'roles:delete', label: 'Roles: Delete Custom Role' },
+  { id: 'rbac:audit_refresh', label: 'Audit: Refresh Trail' },
+  { id: 'device:tab_cameras', label: 'Devices: Cameras Tab' },
+  { id: 'device:tab_scale', label: 'Devices: Weighbridge Tab' },
+  { id: 'device:tab_printers', label: 'Devices: Slip Printers Tab' },
+  { id: 'device:tab_ftp', label: 'Devices: FTP Profiles Tab' },
+  { id: 'settings:tab_profile', label: 'Settings: Company Profile Tab' },
+  { id: 'settings:tab_branding', label: 'Settings: Branding & Logo Tab' },
+  { id: 'settings:tab_security', label: 'Settings: Password & Security Tab' },
+  { id: 'settings:save', label: 'Settings: Save Changes' },
+  { id: 'dashboard:kpi_summary', label: 'Dashboard: KPI Summary Cards (IN/OUT/Trips)', superOnly: true },
+  { id: 'dashboard:plant_chart', label: 'Dashboard: Plant-Wise Movement Chart', superOnly: true },
+  { id: 'dashboard:plant_table', label: 'Dashboard: Plant-Wise & Total Summary Table', superOnly: true },
+  { id: 'dashboard:vehicle_trips', label: 'Dashboard: Vehicle Trip Counts Table', superOnly: true },
+  { id: 'dashboard:recent_captures', label: 'Dashboard: Recent Gate Captures & FTP Photos', superOnly: true },
+];
+
 export default function UserManagement() {
-  const { user: currentUser, plants: contextPlants, activePlant, isSuperAdmin } = useAuth();
-  const plants = (contextPlants && contextPlants.length > 0) ? contextPlants : DEFAULT_PLANTS;
-  const userPlantId = (currentUser?.plantId && currentUser.plantId !== 'all')
-    ? currentUser.plantId
-    : (activePlant?.id || plants[0]?.id || 'PL01');
-  const userPlantObj = plants.find(p => p.id === userPlantId);
-  const userPlantName = userPlantObj?.name || currentUser?.plantName || activePlant?.name || 'Plant 01 • Shamshabad Central';
+  const { user: currentUser, isSuperAdmin, hasAllPlantsAccess, hasPermission, plants: authPlants, activePlant, refreshPlants } = useAuth();
+
+  const effectivePlantId = hasAllPlantsAccess
+    ? (activePlant?.id || 'all')
+    : (currentUser?.plantId && currentUser.plantId !== 'all' ? currentUser.plantId : (activePlant?.id || 'PL01'));
+
+  const canUsersTab = isSuperAdmin || hasPermission('rbac:tab_users');
+  const canRolesTab = isSuperAdmin || hasPermission('rbac:tab_roles');
+  const canAuditTab = isSuperAdmin || hasPermission('rbac:tab_audit');
+
+  const canRefresh = isSuperAdmin || hasPermission('rbac:refresh');
+  const canCreateUser = isSuperAdmin || hasPermission('users:create');
+  const canEditUser = isSuperAdmin || hasPermission('users:edit');
+  const canDeleteUser = isSuperAdmin || hasPermission('users:delete');
+  const canPrintImagesControl = isSuperAdmin || hasPermission('users:print_images_control');
+  const canCreateRole = isSuperAdmin || hasPermission('roles:create');
+  const canEditRole = isSuperAdmin || hasPermission('roles:edit');
+  const canDeleteRole = isSuperAdmin || hasPermission('roles:delete');
+  const canAuditRefresh = isSuperAdmin || hasPermission('rbac:audit_refresh');
+
+  const permittedTabs = useMemo(() => {
+    const list: string[] = [];
+    if (canUsersTab) list.push('users');
+    if (canRolesTab) list.push('roles');
+    if (canAuditTab) list.push('audit');
+    return list;
+  }, [canUsersTab, canRolesTab, canAuditTab]);
+
+  const [activeTab, setActiveTab] = useState(permittedTabs[0] || 'users');
+  useEffect(() => {
+    if (permittedTabs.length > 0 && !permittedTabs.includes(activeTab)) {
+      setActiveTab(permittedTabs[0]);
+    }
+  }, [permittedTabs, activeTab]);
 
   const [users, setUsers] = useState<User[]>([]);
   const [roles, setRoles] = useState<Role[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [searchQuery, setSearchQuery] = useState<string>('');
-  const [selectedRoleFilter, setSelectedRoleFilter] = useState<string>('all');
-  const [selectedStatusFilter, setSelectedStatusFilter] = useState<string>('all');
-  const [selectedPlantFilter, setSelectedPlantFilter] = useState<string>(isSuperAdmin ? 'all' : userPlantId);
+  const [dbPlants, setDbPlants] = useState<Plant[]>([]);
+  const [auditLogs, setAuditLogs] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [auditModuleFilter, setAuditModuleFilter] = useState('all');
 
-  // Modal dialog states
-  const [dialogOpen, setDialogOpen] = useState<boolean>(false);
+  const plants = dbPlants.length > 0 ? dbPlants : authPlants;
+
+  // User dialog
+  const [userDialogOpen, setUserDialogOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<User | null>(null);
-  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState<boolean>(false);
-  const [userToDelete, setUserToDelete] = useState<User | null>(null);
-
-  // Form fields
-  const [formData, setFormData] = useState({
+  const [userForm, setUserForm] = useState({
     username: '',
     name: '',
     email: '',
-    phone: '',
-    roleId: 'weighbridge_operator',
-    plantId: userPlantId,
-    plantName: userPlantName,
-    department: 'Operations',
-    shift: 'General (09:00 - 18:00)',
-    status: 'active' as 'active' | 'inactive' | 'suspended',
     password: '',
+    roleId: 'weighbridge_operator',
+    plantId: 'PL01',
+    plantName: 'Plant 01 • Shamshabad Central',
+    phone: '',
+    department: 'Operations',
+    shift: 'General',
+    status: 'active' as 'active' | 'inactive' | 'suspended',
+    allowPrintImages: false,
   });
 
-  useEffect(() => {
-    setSelectedPlantFilter(isSuperAdmin ? (activePlant?.id || 'all') : userPlantId);
-  }, [isSuperAdmin, activePlant?.id, userPlantId]);
+  // Role dialog
+  const [roleDialogOpen, setRoleDialogOpen] = useState(false);
+  const [editingRole, setEditingRole] = useState<Role | null>(null);
+  const [roleForm, setRoleForm] = useState({
+    name: '',
+    description: '',
+    color: 'blue',
+    modules: ['/'] as string[],
+    permissions: [] as string[],
+  });
 
-  const fetchData = async () => {
+  const loadAllData = useCallback(async () => {
     setLoading(true);
     try {
-      const [usersData, rolesData] = await Promise.all([
-        api.getUsers(isSuperAdmin ? undefined : { plantId: userPlantId }),
+      const [uRes, rRes, aRes, pRes] = await Promise.allSettled([
+        api.getUsers(effectivePlantId !== 'all' ? { plantId: effectivePlantId } : undefined),
         api.getRoles(),
+        api.getAuditLogs({ limit: 100 }),
+        api.getPlants(),
       ]);
-      const rawUsers = usersData || [];
-      const scopedUsers = isSuperAdmin
-        ? rawUsers
-        : rawUsers.filter(
-            (u) => u.plantId === userPlantId && u.roleId !== 'super_admin' && u.roleId !== 'admin'
-          );
-      setUsers(scopedUsers);
-      setRoles(rolesData || []);
-    } catch (err: any) {
-      toast.error('Failed to load user management data', {
-        description: err.message,
-      });
+      if (uRes.status === 'fulfilled' && Array.isArray(uRes.value)) setUsers(uRes.value);
+      if (rRes.status === 'fulfilled' && Array.isArray(rRes.value)) setRoles(rRes.value);
+      if (aRes.status === 'fulfilled' && Array.isArray(aRes.value)) setAuditLogs(aRes.value);
+      if (pRes.status === 'fulfilled' && Array.isArray(pRes.value)) setDbPlants(pRes.value);
+      refreshPlants();
     } finally {
       setLoading(false);
     }
-  };
+  }, [effectivePlantId, refreshPlants]);
 
   useEffect(() => {
-    fetchData();
-  }, [isSuperAdmin, userPlantId]);
+    loadAllData();
+  }, [loadAllData]);
 
-  const handleOpenAddDialog = () => {
-    const defaultRole = 'weighbridge_operator';
-    const defaultPlantId = isSuperAdmin ? (plants[0]?.id || 'PL01') : userPlantId;
-    const defaultPlantName = plants.find(p => p.id === defaultPlantId)?.name || userPlantName;
+  const filteredUsers = useMemo(() => {
+    let list = users;
+    if (effectivePlantId && effectivePlantId !== 'all') {
+      list = list.filter((u) => u.plantId === effectivePlantId);
+    }
+    if (!searchQuery.trim()) return list;
+    const q = searchQuery.toLowerCase();
+    return list.filter(
+      (u) =>
+        u.name.toLowerCase().includes(q) ||
+        u.username.toLowerCase().includes(q) ||
+        u.email.toLowerCase().includes(q) ||
+        u.roleName.toLowerCase().includes(q) ||
+        (u.plantName || '').toLowerCase().includes(q)
+    );
+  }, [users, searchQuery, effectivePlantId]);
+
+  const filteredAudits = useMemo(() => {
+    if (auditModuleFilter === 'all') return auditLogs;
+    return auditLogs.filter((a) => String(a.module || '').toLowerCase() === auditModuleFilter);
+  }, [auditLogs, auditModuleFilter]);
+
+  const resolveDefaultPlant = useCallback(() => {
+    if (effectivePlantId && effectivePlantId !== 'all') {
+      const found = plants.find((p) => p.id === effectivePlantId);
+      return {
+        id: effectivePlantId,
+        name: found?.name || activePlant?.name || 'Assigned Plant',
+      };
+    }
+    const first = plants[0];
+    return {
+      id: first?.id || 'PL01',
+      name: first?.name || 'Plant 01 • Shamshabad Central',
+    };
+  }, [effectivePlantId, plants, activePlant]);
+
+  // User CRUD
+  const openCreateUser = () => {
     setEditingUser(null);
-    setFormData({
+    const defaultRole = 'weighbridge_operator';
+    const defPlant = resolveDefaultPlant();
+    setUserForm({
       username: '',
       name: '',
       email: '',
-      phone: '',
-      roleId: defaultRole,
-      plantId: defaultPlantId,
-      plantName: defaultPlantName,
-      department: 'Quality & Weighment',
-      shift: 'General (09:00 - 18:00)',
-      status: 'active',
       password: '',
+      roleId: defaultRole,
+      plantId: defPlant.id,
+      plantName: defPlant.name,
+      phone: '',
+      department: 'Operations',
+      shift: 'General',
+      status: 'active',
+      allowPrintImages: false,
     });
-    setDialogOpen(true);
+    setUserDialogOpen(true);
   };
 
-  const handleOpenEditDialog = (user: User) => {
-    setEditingUser(user);
-    const resolvedPlantId = isSuperAdmin
-      ? (user.plantId || (user.roleId === 'super_admin' || user.roleId === 'admin' ? 'all' : 'PL01'))
-      : userPlantId;
-    const resolvedPlantName = resolvedPlantId === 'all'
+  const openEditUser = (u: User) => {
+    setEditingUser(u);
+    const isTargetSuper = u.roleId === 'super_admin' || u.roleId === 'superadmin';
+    const isTargetAllPlants = isTargetSuper || u.roleId === 'admin';
+    const defPlant = resolveDefaultPlant();
+    const assignedPlantId = isTargetAllPlants
+      ? 'all'
+      : (u.plantId && u.plantId !== 'all' ? u.plantId : defPlant.id);
+    const matchedPlant = plants.find((p) => p.id === assignedPlantId);
+    const assignedPlantName = isTargetSuper
       ? 'All Plants (Super Admin)'
-      : (plants.find(p => p.id === resolvedPlantId)?.name || user.plantName || userPlantName);
-    setFormData({
-      username: user.username,
-      name: user.name,
-      email: user.email,
-      phone: user.phone || '',
-      roleId: isSuperAdmin ? user.roleId : 'weighbridge_operator',
-      plantId: resolvedPlantId,
-      plantName: resolvedPlantName,
-      department: user.department || 'Operations',
-      shift: user.shift || 'General',
-      status: user.status,
-      password: '', // blank unless updating
+      : isTargetAllPlants
+        ? 'All Plants'
+        : (matchedPlant?.name || u.plantName || defPlant.name);
+
+    setUserForm({
+      username: u.username,
+      name: u.name,
+      email: u.email,
+      password: '',
+      roleId: u.roleId,
+      plantId: assignedPlantId,
+      plantName: assignedPlantName,
+      phone: u.phone || '',
+      department: u.department || '',
+      shift: u.shift || '',
+      status: u.status,
+      allowPrintImages: Boolean(u.allowPrintImages),
     });
-    setDialogOpen(true);
+    setUserDialogOpen(true);
   };
 
-  const handleSaveUser = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!formData.name || !formData.username) {
-      toast.error('Name and username are required');
+  const handleRoleChangeInForm = (nextRoleId: string) => {
+    if (nextRoleId === 'super_admin' || nextRoleId === 'superadmin' || nextRoleId === 'admin') {
+      const isSuper = nextRoleId !== 'admin';
+      setUserForm((prev) => ({
+        ...prev,
+        roleId: nextRoleId,
+        plantId: 'all',
+        plantName: isSuper ? 'All Plants (Super Admin)' : 'All Plants',
+      }));
+    } else {
+      setUserForm((prev) => {
+        const defPlant = resolveDefaultPlant();
+        const nextPlantId = prev.plantId && prev.plantId !== 'all' ? prev.plantId : defPlant.id;
+        const matched = plants.find((p) => p.id === nextPlantId);
+        return {
+          ...prev,
+          roleId: nextRoleId,
+          plantId: nextPlantId,
+          plantName: matched?.name || prev.plantName || defPlant.name,
+        };
+      });
+    }
+  };
+
+  const handlePlantChangeInForm = (nextPlantId: string) => {
+    const matched = plants.find((p) => p.id === nextPlantId);
+    setUserForm((prev) => ({
+      ...prev,
+      plantId: nextPlantId,
+      plantName: matched?.name || nextPlantId,
+    }));
+  };
+
+  const handleSaveUser = async () => {
+    try {
+      const isTargetSuper = userForm.roleId === 'super_admin' || userForm.roleId === 'superadmin';
+      const isTargetAllPlants = isTargetSuper || userForm.roleId === 'admin';
+      const payload = {
+        ...userForm,
+        plantId: isTargetAllPlants ? 'all' : userForm.plantId,
+        plantName: isTargetSuper ? 'All Plants (Super Admin)' : isTargetAllPlants ? 'All Plants' : userForm.plantName,
+      };
+      if (editingUser) {
+        await api.updateUser(editingUser.id, payload);
+        toast.success('User updated');
+      } else {
+        await api.createUser(payload);
+        toast.success('User created');
+      }
+      setUserDialogOpen(false);
+      window.dispatchEvent(new Event('rmc_auth_refresh'));
+      loadAllData();
+    } catch (err: any) {
+      toast.error('Failed to save user', { description: err.message });
+    }
+  };
+
+  const handleToggleUserStatus = async (u: User) => {
+    const nextStatus = u.status === 'active' ? 'inactive' : 'active';
+    try {
+      await api.updateUser(u.id, { status: nextStatus });
+      toast.success(`User ${nextStatus === 'active' ? 'activated' : 'deactivated'}`);
+      loadAllData();
+    } catch (err: any) {
+      toast.error('Failed to update status', { description: err.message });
+    }
+  };
+
+  const handleTogglePrintImages = async (u: User, checked: boolean) => {
+    try {
+      await api.updateUser(u.id, { allowPrintImages: checked });
+      setUsers((prev) => prev.map((x) => (x.id === u.id ? { ...x, allowPrintImages: checked } : x)));
+      window.dispatchEvent(new Event('rmc_auth_refresh'));
+      toast.success(`Print Images ${checked ? 'enabled' : 'disabled'} for ${u.name}`);
+    } catch (err: any) {
+      toast.error('Failed to update Print Images access', { description: err.message });
+    }
+  };
+
+  const handleDeleteUser = async (u: User) => {
+    try {
+      await api.deleteUser(u.id);
+      toast.success('User deleted');
+      loadAllData();
+    } catch (err: any) {
+      toast.error('Failed to delete user', { description: err.message });
+    }
+  };
+
+  // Role CRUD
+  const openCreateRole = () => {
+    setEditingRole(null);
+    setRoleForm({
+      name: '',
+      description: '',
+      color: 'blue',
+      modules: ['/'],
+      permissions: [],
+    });
+    setRoleDialogOpen(true);
+  };
+
+  const openEditRole = (r: Role) => {
+    setEditingRole(r);
+    setRoleForm({
+      name: r.name,
+      description: r.description || '',
+      color: r.color || 'blue',
+      modules: Array.isArray(r.modules) ? [...r.modules] : [],
+      permissions: Array.isArray(r.permissions) ? [...r.permissions] : [],
+    });
+    setRoleDialogOpen(true);
+  };
+
+  const handleSaveRole = async () => {
+    if (!roleForm.name.trim()) {
+      toast.error('Role name is required');
       return;
     }
-
     try {
-      if (editingUser) {
-        // Update user
-        const payload: any = {
-          name: formData.name,
-          username: formData.username,
-          email: formData.email,
-          phone: formData.phone,
-          roleId: formData.roleId,
-          plantId: formData.plantId,
-          plantName: formData.plantName,
-          department: formData.department,
-          shift: formData.shift,
-          status: formData.status,
-        };
-        if (formData.password.trim()) {
-          payload.password = formData.password.trim();
-        }
-
-        await api.updateUser(editingUser.id, payload);
-        toast.success(`User ${formData.name} updated successfully`);
+      if (editingRole) {
+        await api.updateRole(editingRole.id, roleForm);
+        toast.success('Role permissions updated');
       } else {
-        // Create user
-        if (!formData.password) {
-          toast.error('Password is required for new users');
-          return;
-        }
-
-        await api.createUser(formData);
-        toast.success(`User ${formData.name} created successfully`);
+        await api.createRole(roleForm);
+        toast.success('Custom role created');
       }
-
-      setDialogOpen(false);
-      fetchData();
+      setRoleDialogOpen(false);
+      window.dispatchEvent(new Event('rmc_auth_refresh'));
+      loadAllData();
     } catch (err: any) {
-      toast.error('Failed to save user', {
-        description: err.message,
-      });
+      toast.error('Failed to save role', { description: err.message });
     }
   };
 
-  const handleToggleStatus = async (user: User) => {
-    const newStatus = user.status === 'active' ? 'inactive' : 'active';
+  const handleDeleteRole = async (r: Role) => {
     try {
-      await api.updateUserStatus(user.id, newStatus);
-      toast.success(`Status updated for ${user.name}`, {
-        description: `Set to ${newStatus}`,
-      });
-      setUsers(users.map(u => u.id === user.id ? { ...u, status: newStatus } : u));
+      await api.deleteRole(r.id);
+      toast.success('Custom role deleted');
+      loadAllData();
     } catch (err: any) {
-      toast.error('Failed to update status', {
-        description: err.message,
-      });
+      toast.error('Failed to delete role', { description: err.message });
     }
   };
 
-  const handleDeleteUser = async () => {
-    if (!userToDelete) return;
-    try {
-      await api.deleteUser(userToDelete.id);
-      toast.success(`User ${userToDelete.name} deleted`);
-      setDeleteConfirmOpen(false);
-      setUserToDelete(null);
-      fetchData();
-    } catch (err: any) {
-      toast.error('Failed to delete user', {
-        description: err.message,
-      });
-    }
-  };
-
-  // Filtered users list
-  const filteredUsers = users.filter((u) => {
-    const matchesSearch = 
-      u.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      u.username.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      (u.email && u.email.toLowerCase().includes(searchQuery.toLowerCase())) ||
-      (u.phone && u.phone.includes(searchQuery)) ||
-      (u.plantName && u.plantName.toLowerCase().includes(searchQuery.toLowerCase()));
-
-    const matchesRole = selectedRoleFilter === 'all' || u.roleId === selectedRoleFilter;
-    const matchesStatus = selectedStatusFilter === 'all' || u.status === selectedStatusFilter;
-    const matchesPlant = isSuperAdmin
-      ? (selectedPlantFilter === 'all' || u.plantId === selectedPlantFilter)
-      : u.plantId === userPlantId;
-
-    return matchesSearch && matchesRole && matchesStatus && matchesPlant;
-  });
-
-  // Stats calculation
-  const totalUsers = users.length;
-  const activeUsers = users.filter(u => u.status === 'active').length;
-  const totalRolesCount = roles.length;
-  const departmentsCount = new Set(users.map(u => u.department).filter(Boolean)).size;
-  const visiblePlantsCount = isSuperAdmin ? plants.length : 1;
-
-  return (
-    <div className="space-y-6">
-      {/* Header section */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-2xl font-bold tracking-tight text-foreground">
-              User Management
-            </h1>
-            <Badge variant="outline" className="text-xs bg-primary/10 text-primary border-primary/20">
-              RBAC Enabled
-            </Badge>
-          </div>
-          <p className="text-sm text-muted-foreground mt-0.5">
-            Configure plant operators, operational shift rosters, role authorizations, and terminal credentials.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={fetchData}
-            disabled={loading}
-            className="gap-1.5"
-          >
-            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-            Refresh
-          </Button>
-          <Button
-            size="sm"
-            onClick={handleOpenAddDialog}
-            className="gap-1.5 shadow-sm"
-          >
-            <UserPlus className="h-4 w-4" />
-            Add Plant Operator
-          </Button>
-        </div>
-      </div>
-
-      {/* KPI Stats cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <Card className="bg-card/70 border-border/70 backdrop-blur-sm">
-          <CardHeader className="p-4 pb-2 flex flex-row items-center justify-between">
-            <span className="text-xs font-medium text-muted-foreground">Total Plant Users</span>
-            <Users className="h-4 w-4 text-blue-500" />
-          </CardHeader>
-          <CardContent className="p-4 pt-0">
-            <div className="text-2xl font-bold text-foreground">{totalUsers}</div>
-            <p className="text-xs text-muted-foreground mt-1">Configured accounts</p>
-          </CardContent>
-        </Card>
-
-        <Card className="bg-card/70 border-border/70 backdrop-blur-sm">
-          <CardHeader className="p-4 pb-2 flex flex-row items-center justify-between">
-            <span className="text-xs font-medium text-muted-foreground">Active Operators</span>
-            <CheckCircle2 className="h-4 w-4 text-emerald-500" />
-          </CardHeader>
-          <CardContent className="p-4 pt-0">
-            <div className="text-2xl font-bold text-emerald-400">{activeUsers}</div>
-            <p className="text-xs text-muted-foreground mt-1">Authorized for plant operations</p>
-          </CardContent>
-        </Card>
-
-        <Card className="bg-card/70 border-border/70 backdrop-blur-sm">
-          <CardHeader className="p-4 pb-2 flex flex-row items-center justify-between">
-            <span className="text-xs font-medium text-muted-foreground">Operational Plants</span>
-            <Factory className="h-4 w-4 text-amber-500" />
-          </CardHeader>
-          <CardContent className="p-4 pt-0">
-            <div className="text-2xl font-bold text-amber-400">{visiblePlantsCount}</div>
-            <p className="text-xs text-muted-foreground mt-1">
-              {isSuperAdmin ? 'RMC plant terminals network' : userPlantName}
+  if (permittedTabs.length === 0) {
+    return (
+      <div className="p-6 max-w-xl mx-auto">
+        <Card className="border-destructive/30">
+          <CardContent className="py-10 text-center space-y-2">
+            <ShieldAlert className="h-8 w-8 text-destructive mx-auto" />
+            <h2 className="text-lg font-semibold">No Security Module Permissions</h2>
+            <p className="text-sm text-muted-foreground">
+              Your role does not have access to Personnel, Security Matrix, or Audit Trail.
             </p>
           </CardContent>
         </Card>
+      </div>
+    );
+  }
 
-        <Card className="bg-card/70 border-border/70 backdrop-blur-sm">
-          <CardHeader className="p-4 pb-2 flex flex-row items-center justify-between">
-            <span className="text-xs font-medium text-muted-foreground">Departments</span>
-            <Building2 className="h-4 w-4 text-purple-500" />
+  const isFormSuperAdmin = userForm.roleId === 'super_admin' || userForm.roleId === 'superadmin';
+  const isFormAllPlantsRole = isFormSuperAdmin || userForm.roleId === 'admin';
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-[#263746]">User & Role Security (RBAC)</h1>
+          <p className="text-sm text-[#64748B]">
+            Manage personnel accounts, plant assignments, granular permissions, and live MySQL security audit logs.
+          </p>
+        </div>
+        {canRefresh && (
+          <Button variant="outline" size="sm" onClick={loadAllData} disabled={loading}>
+            <RefreshCw className={`h-4 w-4 mr-1.5 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </Button>
+        )}
+      </div>
+
+      {/* Top Summary Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <Card>
+          <CardHeader className="pb-2">
+            <CardDescription className="text-xs font-semibold uppercase tracking-wide">
+              {effectivePlantId === 'all' ? 'Total Users (All Plants)' : 'Plant Users'}
+            </CardDescription>
+            <CardTitle className="text-2xl font-bold text-[#F28C00] tabular-nums flex items-center justify-between">
+              {filteredUsers.length}
+              <Users className="h-5 w-5 text-[#263746]" />
+            </CardTitle>
           </CardHeader>
-          <CardContent className="p-4 pt-0">
-            <div className="text-2xl font-bold text-purple-400">{departmentsCount}</div>
-            <p className="text-xs text-muted-foreground mt-1">Plant operational wings</p>
+        </Card>
+        <Card>
+          <CardHeader className="pb-2">
+            <CardDescription className="text-xs font-semibold uppercase tracking-wide">Total Roles</CardDescription>
+            <CardTitle className="text-2xl font-bold text-[#F28C00] tabular-nums flex items-center justify-between">
+              {roles.length}
+              <ShieldCheck className="h-5 w-5 text-[#56A9E8]" />
+            </CardTitle>
+          </CardHeader>
+        </Card>
+        <Card>
+          <CardHeader className="pb-2">
+            <CardDescription className="text-xs font-semibold uppercase tracking-wide">Active Operator</CardDescription>
+            <CardTitle className="text-base font-bold text-[#263746] truncate">
+              {currentUser?.name || 'Unknown'}
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="pt-0 text-xs text-[#64748B]">
+            {currentUser?.roleName}
           </CardContent>
+        </Card>
+        <Card>
+          <CardHeader className="pb-2">
+            <CardDescription className="text-xs font-semibold uppercase tracking-wide">Security Engine</CardDescription>
+            <CardTitle className="text-base flex items-center gap-2 text-emerald-600">
+              <Database className="h-4 w-4" />
+              Enforced (scrypt + HMAC)
+            </CardTitle>
+          </CardHeader>
         </Card>
       </div>
 
-      {/* Filter and Search Bar */}
-      <Card className="bg-card/50 border-border/70">
-        <CardContent className="p-4">
-          <div className="flex flex-col md:flex-row items-stretch md:items-center gap-3">
-            {/* Search Input */}
-            <div className="relative flex-1">
-              <Search className="h-4 w-4 text-muted-foreground absolute left-3 top-3" />
-              <Input
-                placeholder="Search by operator name, username, email, plant..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="pl-9 bg-background/80"
-              />
-            </div>
+      <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-4">
+        <TabsList className="grid w-full max-w-xl grid-cols-3">
+          {canUsersTab && (
+            <TabsTrigger value="users" className="gap-1.5">
+              <Users className="h-4 w-4" />
+              Personnel
+            </TabsTrigger>
+          )}
+          {canRolesTab && (
+            <TabsTrigger value="roles" className="gap-1.5">
+              <ShieldCheck className="h-4 w-4" />
+              Security Matrix
+            </TabsTrigger>
+          )}
+          {canAuditTab && (
+            <TabsTrigger value="audit" className="gap-1.5">
+              <History className="h-4 w-4" />
+              Audit Trail
+            </TabsTrigger>
+          )}
+        </TabsList>
 
-            {/* Plant Filter */}
-            {isSuperAdmin ? (
-              <div className="w-full md:w-52">
-                <Select value={selectedPlantFilter} onValueChange={setSelectedPlantFilter}>
-                  <SelectTrigger className="bg-background/80">
-                    <SelectValue placeholder="Filter by Plant" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="all">All Plants ({plants.length})</SelectItem>
-                    {plants.map((p) => (
-                      <SelectItem key={p.id} value={p.id}>
-                        {p.name.split('•')[0]?.trim()} ({p.code})
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+        {/* 1. PERSONNEL TAB */}
+        {canUsersTab && (
+          <TabsContent value="users" className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="relative w-full max-w-sm">
+                <Search className="h-4 w-4 absolute left-3 top-2.5 text-muted-foreground" />
+                <Input
+                  className="pl-9"
+                  placeholder="Search users by name, username, role, or plant..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                />
               </div>
-            ) : (
-              <div className="flex items-center gap-1.5 px-3 py-2 rounded-md border border-border/70 bg-muted/40 text-xs font-medium text-foreground">
-                <Factory className="h-3.5 w-3.5 text-amber-500 shrink-0" />
-                <span className="truncate max-w-[180px]">{userPlantName}</span>
-              </div>
-            )}
-
-            {/* Role Filter */}
-            <div className="w-full md:w-48">
-              <Select value={selectedRoleFilter} onValueChange={setSelectedRoleFilter}>
-                <SelectTrigger className="bg-background/80">
-                  <SelectValue placeholder="Filter by Role" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">All Roles ({users.length})</SelectItem>
-                  {roles.map((r) => (
-                    <SelectItem key={r.id} value={r.id}>
-                      {r.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              {canCreateUser && (
+                <Button size="sm" onClick={openCreateUser}>
+                  <UserPlus className="h-4 w-4 mr-1.5" />
+                  Create User
+                </Button>
+              )}
             </div>
 
-            {/* Status Filter */}
-            <div className="w-full md:w-40">
-              <Select value={selectedStatusFilter} onValueChange={setSelectedStatusFilter}>
-                <SelectTrigger className="bg-background/80">
-                  <SelectValue placeholder="Filter by Status" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">All Statuses</SelectItem>
-                  <SelectItem value="active">Active</SelectItem>
-                  <SelectItem value="inactive">Inactive</SelectItem>
-                  <SelectItem value="suspended">Suspended</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* User Table */}
-      <Card className="border-border/70 overflow-hidden">
-        <div className="overflow-x-auto">
-          <Table>
-            <TableHeader className="bg-muted/40">
-              <TableRow>
-                <TableHead className="w-[220px]">Operator Name</TableHead>
-                <TableHead>Assigned Role</TableHead>
-                <TableHead>Operating Plant</TableHead>
-                <TableHead>Department & Shift</TableHead>
-                <TableHead>Contact Information</TableHead>
-                <TableHead>Status</TableHead>
-                <TableHead>Last Activity</TableHead>
-                <TableHead className="text-right">Actions</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {loading ? (
-                <TableRow>
-                  <TableCell colSpan={8} className="h-32 text-center text-muted-foreground">
-                    <div className="flex items-center justify-center gap-2">
-                      <RefreshCw className="h-4 w-4 animate-spin" />
-                      Loading plant users...
-                    </div>
-                  </TableCell>
-                </TableRow>
-              ) : filteredUsers.length === 0 ? (
-                <TableRow>
-                  <TableCell colSpan={8} className="h-32 text-center text-muted-foreground">
-                    No operators match the selected criteria.
-                  </TableCell>
-                </TableRow>
-              ) : (
-                filteredUsers.map((user) => {
-                  const roleObj = user.role || roles.find(r => r.id === user.roleId);
-                  const roleColor = user.roleColor || roleObj?.color || '#3b82f6';
-                  const roleName = user.roleName || roleObj?.name || user.roleId;
-
-                  return (
-                    <TableRow key={user.id} className="hover:bg-muted/30 transition-colors">
-                      {/* Name & Username */}
-                      <TableCell>
-                        <div className="flex items-center gap-3">
-                          <div 
-                            className="h-9 w-9 rounded-full flex items-center justify-center font-bold text-xs text-white shadow-sm shrink-0"
-                            style={{ backgroundColor: roleColor }}
+            <Card>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Operator</TableHead>
+                    <TableHead>Role</TableHead>
+                    <TableHead>Assigned Plant</TableHead>
+                    <TableHead>Status</TableHead>
+                    <TableHead>Print Images Access</TableHead>
+                    <TableHead className="text-right">Actions</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {filteredUsers.map((u) => {
+                    const isTargetSuper = u.roleId === 'super_admin';
+                    const matchedPlant = plants.find((p) => p.id === u.plantId);
+                    const displayPlant = isTargetSuper || u.plantId === 'all'
+                      ? 'All Plants'
+                      : (matchedPlant?.name || u.plantName || u.plantId || 'PL01');
+                    return (
+                      <TableRow key={u.id}>
+                        <TableCell>
+                          <div className="font-medium">{u.name}</div>
+                          <div className="text-xs text-muted-foreground">
+                            @{u.username} • {u.email}
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant="outline">{u.roleName}</Badge>
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant={isTargetSuper || u.plantId === 'all' ? 'secondary' : 'outline'} className="gap-1">
+                            <Factory className="h-3 w-3" />
+                            {displayPlant}
+                          </Badge>
+                        </TableCell>
+                        <TableCell>
+                          <Badge
+                            variant={u.status === 'active' ? 'default' : 'secondary'}
+                            className="cursor-pointer"
+                            onClick={() => canEditUser && (!isTargetSuper || isSuperAdmin) && handleToggleUserStatus(u)}
                           >
-                            {user.name ? user.name.slice(0, 2).toUpperCase() : 'U'}
-                          </div>
-                          <div className="min-w-0">
-                            <div className="font-semibold text-foreground text-sm flex items-center gap-1.5">
-                              {user.name}
-                              {user.id === currentUser?.id && (
-                                <Badge variant="secondary" className="text-[10px] px-1 py-0 h-4">
-                                  You
-                                </Badge>
-                              )}
-                            </div>
-                            <div className="text-xs text-muted-foreground font-mono">
-                              @{user.username}
-                            </div>
-                          </div>
-                        </div>
-                      </TableCell>
-
-                      {/* Assigned Role */}
-                      <TableCell>
-                        <Badge 
-                          variant="outline" 
-                          className="text-xs font-medium border"
-                          style={{ 
-                            borderColor: `${roleColor}50`, 
-                            color: roleColor,
-                            backgroundColor: `${roleColor}10`
-                          }}
-                        >
-                          <ShieldCheck className="h-3 w-3 mr-1" />
-                          {roleName}
-                        </Badge>
-                      </TableCell>
-
-                      {/* Assigned Plant */}
-                      <TableCell>
-                        <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-                          <Factory className="h-3.5 w-3.5 text-amber-500 shrink-0" />
-                          <span className="truncate max-w-[170px]" title={user.plantName || 'Plant 01'}>
-                            {user.plantId === 'all' ? (
-                              <Badge variant="outline" className="text-[10px] bg-purple-500/10 text-purple-400 border-purple-500/30">
-                                All Plants (Global)
-                              </Badge>
-                            ) : (
-                              user.plantName || 'Plant 01 • Shamshabad'
-                            )}
-                          </span>
-                        </div>
-                      </TableCell>
-
-                      {/* Department & Shift */}
-                      <TableCell>
-                        <div className="text-xs space-y-0.5">
-                          <div className="font-medium text-foreground flex items-center gap-1">
-                            <Building2 className="h-3 w-3 text-muted-foreground" />
-                            {user.department || 'Operations'}
-                          </div>
-                          <div className="text-muted-foreground flex items-center gap-1">
-                            <Clock className="h-3 w-3 text-muted-foreground" />
-                            {user.shift || 'General'}
-                          </div>
-                        </div>
-                      </TableCell>
-
-                      {/* Contact Info */}
-                      <TableCell>
-                        <div className="text-xs space-y-0.5">
-                          <div className="text-muted-foreground flex items-center gap-1.5 truncate max-w-[190px]">
-                            <Mail className="h-3 w-3 shrink-0" />
-                            <span className="truncate">{user.email || '—'}</span>
-                          </div>
-                          {user.phone && (
-                            <div className="text-muted-foreground flex items-center gap-1.5">
-                              <Phone className="h-3 w-3 shrink-0" />
-                              <span>{user.phone}</span>
-                            </div>
+                            {u.status}
+                          </Badge>
+                        </TableCell>
+                        <TableCell>
+                          <Switch
+                            checked={Boolean(u.allowPrintImages)}
+                            disabled={!canPrintImagesControl || (isTargetSuper && !isSuperAdmin)}
+                            onCheckedChange={(checked) => handleTogglePrintImages(u, checked)}
+                          />
+                        </TableCell>
+                        <TableCell className="text-right space-x-1">
+                          {canEditUser && (!isTargetSuper || isSuperAdmin) && (
+                            <Button variant="outline" size="sm" onClick={() => openEditUser(u)}>
+                              <Edit3 className="h-3.5 w-3.5" />
+                            </Button>
                           )}
-                        </div>
-                      </TableCell>
-
-                      {/* Status */}
-                      <TableCell>
-                        {(() => {
-                          const canManageRow =
-                            isSuperAdmin ||
-                            (user.roleId === 'weighbridge_operator' && user.plantId === userPlantId);
-                          return (
-                            <button
-                              onClick={() => canManageRow && handleToggleStatus(user)}
-                              disabled={!canManageRow}
-                              title={canManageRow ? 'Click to toggle status' : 'Status managed by Super Admin'}
-                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium transition-all ${
-                                canManageRow ? 'hover:opacity-80 cursor-pointer' : 'opacity-80 cursor-default'
-                              }`}
-                              style={{
-                                backgroundColor: 
-                                  user.status === 'active' ? 'rgba(16, 185, 129, 0.15)' :
-                                  user.status === 'suspended' ? 'rgba(239, 68, 68, 0.15)' :
-                                  'rgba(148, 163, 184, 0.15)',
-                                color: 
-                                  user.status === 'active' ? '#10b981' :
-                                  user.status === 'suspended' ? '#ef4444' :
-                                  '#94a3b8',
-                              }}
+                          {canDeleteUser && !isTargetSuper && u.id !== currentUser?.id && (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="text-destructive"
+                              onClick={() => handleDeleteUser(u)}
                             >
-                              <span 
-                                className="h-1.5 w-1.5 rounded-full" 
-                                style={{ 
-                                  backgroundColor: 
-                                    user.status === 'active' ? '#10b981' :
-                                    user.status === 'suspended' ? '#ef4444' :
-                                    '#94a3b8' 
-                                }} 
-                              />
-                              <span className="capitalize">{user.status}</span>
-                            </button>
-                          );
-                        })()}
-                      </TableCell>
-
-                      {/* Last Activity */}
-                      <TableCell className="text-xs text-muted-foreground">
-                        {user.lastLogin 
-                          ? new Date(user.lastLogin).toLocaleDateString('en-GB', {
-                              day: '2-digit',
-                              month: 'short',
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })
-                          : 'Never'}
-                      </TableCell>
-
-                      {/* Actions */}
-                      <TableCell className="text-right">
-                        {(() => {
-                          const canManageRow =
-                            isSuperAdmin ||
-                            (user.roleId === 'weighbridge_operator' && user.plantId === userPlantId);
-                          const isProtectedRoot =
-                            user.id === 'usr_admin' ||
-                            user.id === 'USR-001' ||
-                            user.id === 'USR-SUPER-001' ||
-                            user.id === currentUser?.id;
-                          return (
-                            <div className="flex items-center justify-end gap-1">
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                disabled={!canManageRow}
-                                onClick={() => handleOpenEditDialog(user)}
-                                className="h-8 w-8 p-0"
-                                title={canManageRow ? 'Edit User' : 'Only Weighbridge Operators in your plant can be edited'}
-                              >
-                                <Edit3 className="h-3.5 w-3.5" />
-                              </Button>
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                disabled={!canManageRow || isProtectedRoot}
-                                onClick={() => {
-                                  setUserToDelete(user);
-                                  setDeleteConfirmOpen(true);
-                                }}
-                                className="h-8 w-8 p-0 text-muted-foreground hover:text-red-400"
-                                title={canManageRow ? 'Delete User' : 'Cannot delete this account'}
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </Button>
-                            </div>
-                          );
-                        })()}
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                  {!loading && filteredUsers.length === 0 && (
+                    <TableRow>
+                      <TableCell colSpan={6} className="text-center py-8 text-muted-foreground">
+                        No users found for the selected plant.
                       </TableCell>
                     </TableRow>
-                  );
-                })
+                  )}
+                </TableBody>
+              </Table>
+            </Card>
+          </TabsContent>
+        )}
+
+        {/* 2. SECURITY MATRIX TAB */}
+        {canRolesTab && (
+          <TabsContent value="roles" className="space-y-4">
+            <div className="flex items-center justify-between">
+              <p className="text-sm text-muted-foreground">
+                Configure module routes and granular tab/button permissions per role.
+              </p>
+              {canCreateRole && (
+                <Button size="sm" onClick={openCreateRole}>
+                  <Plus className="h-4 w-4 mr-1.5" />
+                  Create Custom Role
+                </Button>
               )}
-            </TableBody>
-          </Table>
-        </div>
-      </Card>
-
-      {/* ADD / EDIT USER DIALOG */}
-      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <DialogContent className="sm:max-w-md bg-card border-border">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <UserPlus className="h-5 w-5 text-primary" />
-              {editingUser ? 'Edit Plant Operator' : 'Add New Plant Operator'}
-            </DialogTitle>
-            <DialogDescription>
-              {editingUser 
-                ? 'Update operator credentials, operational role assignment, and shift.'
-                : 'Create an operator account and provision terminal access permissions.'}
-            </DialogDescription>
-          </DialogHeader>
-
-          <form onSubmit={handleSaveUser} className="space-y-4 py-2">
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <Label htmlFor="u-name" className="text-xs">Full Name *</Label>
-                <Input
-                  id="u-name"
-                  value={formData.name}
-                  onChange={(e) => setFormData({ ...formData, name: e.target.value })}
-                  placeholder="e.g. Ramesh Reddy"
-                  required
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="u-username" className="text-xs">Username *</Label>
-                <Input
-                  id="u-username"
-                  value={formData.username}
-                  onChange={(e) => setFormData({ ...formData, username: e.target.value })}
-                  placeholder="e.g. ramesh_op"
-                  required
-                />
-              </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <Label htmlFor="u-email" className="text-xs">Email</Label>
-                <Input
-                  id="u-email"
-                  type="email"
-                  value={formData.email}
-                  onChange={(e) => setFormData({ ...formData, email: e.target.value })}
-                  placeholder="ramesh@aparna-rmc.com"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="u-phone" className="text-xs">Phone</Label>
-                <Input
-                  id="u-phone"
-                  value={formData.phone}
-                  onChange={(e) => setFormData({ ...formData, phone: e.target.value })}
-                  placeholder="+91 98765 43210"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <Label htmlFor="u-role" className="text-xs">Operational Role *</Label>
-                <Select 
-                  value={isSuperAdmin ? formData.roleId : 'weighbridge_operator'}
-                  disabled={!isSuperAdmin}
-                  onValueChange={(val) => {
-                    const fallbackPlantId = plants[0]?.id || 'PL01';
-                    const newPlantId = val === 'super_admin'
-                      ? 'all'
-                      : (formData.plantId === 'all' ? fallbackPlantId : formData.plantId);
-                    const foundPlant = plants.find(p => p.id === newPlantId);
-                    setFormData({ 
-                      ...formData, 
-                      roleId: val,
-                      plantId: newPlantId,
-                      plantName: val === 'super_admin' && newPlantId === 'all'
-                        ? 'All Plants (Super Admin)'
-                        : (foundPlant?.name || 'Plant 01 • Shamshabad Central')
-                    });
-                  }}
-                >
-                  <SelectTrigger id="u-role">
-                    <SelectValue placeholder="Select role" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {isSuperAdmin && (
-                      <>
-                        <SelectItem value="super_admin">
-                          <div className="flex items-center gap-2">
-                            <span className="h-2 w-2 rounded-full bg-purple-500 shrink-0" />
-                            <span>Super Admin</span>
-                          </div>
-                        </SelectItem>
-                        <SelectItem value="plant_user">
-                          <div className="flex items-center gap-2">
-                            <span className="h-2 w-2 rounded-full bg-blue-500 shrink-0" />
-                            <span>Plant User</span>
-                          </div>
-                        </SelectItem>
-                      </>
-                    )}
-                    <SelectItem value="weighbridge_operator">
-                      <div className="flex items-center gap-2">
-                        <span className="h-2 w-2 rounded-full bg-emerald-500 shrink-0" />
-                        <span>Weighbridge In-charge / Operator</span>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {roles.map((r) => (
+                <Card key={r.id}>
+                  <CardHeader className="pb-2">
+                    <div className="flex items-start justify-between">
+                      <div>
+                        <CardTitle className="text-base">{r.name}</CardTitle>
+                        <CardDescription className="text-xs mt-1">{r.description}</CardDescription>
                       </div>
-                    </SelectItem>
-                  </SelectContent>
-                </Select>
-                {!isSuperAdmin && (
-                  <p className="text-[11px] text-muted-foreground">
-                    Plant users can only create Weighbridge Operator accounts.
-                  </p>
-                )}
-              </div>
+                      <Badge variant={r.isSystem ? 'secondary' : 'outline'}>
+                        {r.isSystem ? 'System' : 'Custom'}
+                      </Badge>
+                    </div>
+                  </CardHeader>
+                  <CardContent className="space-y-3 text-xs">
+                    <div className="flex gap-3 text-muted-foreground">
+                      <span>Modules: <strong className="text-foreground">{r.modules?.length || 0}</strong></span>
+                      <span>Permissions: <strong className="text-foreground">{r.permissions?.length || 0}</strong></span>
+                      <span>Users: <strong className="text-foreground">{r.userCount || 0}</strong></span>
+                    </div>
+                    <div className="flex gap-2">
+                      {canEditRole && (r.id !== 'super_admin' || isSuperAdmin) && (
+                        <Button variant="outline" size="sm" onClick={() => openEditRole(r)}>
+                          <Edit3 className="h-3.5 w-3.5 mr-1" />
+                          Edit Matrix
+                        </Button>
+                      )}
+                      {canDeleteRole && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="text-destructive"
+                          disabled={r.isSystem}
+                          onClick={() => handleDeleteRole(r)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      )}
+                    </div>
+                  </CardContent>
+                </Card>
+              ))}
+            </div>
+          </TabsContent>
+        )}
 
-              <div className="space-y-1.5">
-                <Label htmlFor="u-plant" className="text-xs">Assigned Plant *</Label>
-                <Select 
-                  value={isSuperAdmin ? formData.plantId : userPlantId}
-                  disabled={!isSuperAdmin}
-                  onValueChange={(val) => {
-                    const selectedPlant = plants.find(p => p.id === val);
-                    setFormData({ 
-                      ...formData, 
-                      plantId: val,
-                      plantName: val === 'all' ? 'All Plants (Super Admin)' : (selectedPlant?.name || 'Plant 01 • Shamshabad Central')
-                    });
-                  }}
-                >
-                  <SelectTrigger id="u-plant">
-                    <SelectValue placeholder="Select plant" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {isSuperAdmin && formData.roleId === 'super_admin' && (
-                      <SelectItem value="all">
-                        <div className="flex items-center gap-2">
-                          <Factory className="h-3 w-3 text-purple-400" />
-                          <span>All Plants (Global)</span>
-                        </div>
-                      </SelectItem>
-                    )}
-                    {plants.map((p) => (
-                      <SelectItem key={p.id} value={p.id}>
-                        <div className="flex items-center gap-2">
-                          <Factory className="h-3 w-3 text-amber-500" />
-                          <span>{p.name.split('•')[0]?.trim()} ({p.code})</span>
-                        </div>
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
+        {/* 3. AUDIT TRAIL TAB */}
+        {canAuditTab && (
+          <TabsContent value="audit" className="space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <Select value={auditModuleFilter} onValueChange={setAuditModuleFilter}>
+                <SelectTrigger className="w-48">
+                  <SelectValue placeholder="Filter by module" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All Modules</SelectItem>
+                  <SelectItem value="auth">Auth</SelectItem>
+                  <SelectItem value="users">Users</SelectItem>
+                  <SelectItem value="roles">Roles</SelectItem>
+                  <SelectItem value="device">Devices</SelectItem>
+                  <SelectItem value="settings">Settings</SelectItem>
+                  <SelectItem value="weighbridge">Weighbridge</SelectItem>
+                </SelectContent>
+              </Select>
+              {canAuditRefresh && (
+                <Button variant="outline" size="sm" onClick={loadAllData}>
+                  <RefreshCw className="h-4 w-4 mr-1.5" />
+                  Refresh Trail
+                </Button>
+              )}
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <Label htmlFor="u-dept" className="text-xs">Department</Label>
-                <Select 
-                  value={formData.department} 
-                  onValueChange={(val) => setFormData({ ...formData, department: val })}
-                >
-                  <SelectTrigger id="u-dept">
-                    <SelectValue placeholder="Select Department" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="Operations">Operations</SelectItem>
-                    <SelectItem value="Security & Logistics">Security & Logistics</SelectItem>
-                    <SelectItem value="Quality & Weighment">Quality & Weighment</SelectItem>
-                    <SelectItem value="Production">Production</SelectItem>
-                    <SelectItem value="Quality Assurance">Quality Assurance</SelectItem>
-                    <SelectItem value="Dispatch Operations">Dispatch Operations</SelectItem>
-                    <SelectItem value="Fleet & Equipment">Fleet & Equipment</SelectItem>
-                    <SelectItem value="Finance & Accounts">Finance & Accounts</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
+            <Card>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Timestamp</TableHead>
+                    <TableHead>Module</TableHead>
+                    <TableHead>Action</TableHead>
+                    <TableHead>Performed By</TableHead>
+                    <TableHead>Details</TableHead>
+                    <TableHead>Severity</TableHead>
+                    <TableHead>Status</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {filteredAudits.map((a) => (
+                    <TableRow key={a.id}>
+                      <TableCell className="text-xs font-mono whitespace-nowrap">
+                        {a.timestamp ? new Date(a.timestamp).toLocaleString() : ''}
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant="outline">{a.module}</Badge>
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">{a.action}</TableCell>
+                      <TableCell className="text-xs">
+                        {a.performedBy?.name || a.userName || 'System'}
+                      </TableCell>
+                      <TableCell className="text-xs max-w-md truncate">{a.details}</TableCell>
+                      <TableCell>
+                        <Badge variant={a.severity === 'warning' ? 'destructive' : 'secondary'}>
+                          {a.severity || 'info'}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="text-xs">{a.status || 'SUCCESS'}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </Card>
+          </TabsContent>
+        )}
+      </Tabs>
 
-              <div className="space-y-1.5">
-                <Label htmlFor="u-shift" className="text-xs">Shift Roster</Label>
-                <Select 
-                  value={formData.shift} 
-                  onValueChange={(val) => setFormData({ ...formData, shift: val })}
-                >
-                  <SelectTrigger id="u-shift">
-                    <SelectValue placeholder="Select Shift" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="Morning (06:00 - 14:00)">Morning (06:00 - 14:00)</SelectItem>
-                    <SelectItem value="General (09:00 - 18:00)">General (09:00 - 18:00)</SelectItem>
-                    <SelectItem value="Afternoon (14:00 - 22:00)">Afternoon (14:00 - 22:00)</SelectItem>
-                    <SelectItem value="Night (22:00 - 06:00)">Night (22:00 - 06:00)</SelectItem>
-                    <SelectItem value="All Shifts">All Shifts</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
+      {/* CREATE / EDIT USER DIALOG */}
+      <Dialog open={userDialogOpen} onOpenChange={setUserDialogOpen}>
+        <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>{editingUser ? 'Edit User' : 'Create User'}</DialogTitle>
+            <DialogDescription>Assign role and plant access. Passwords are stored with salted scrypt hashes.</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 py-2">
+            <div>
+              <Label>Username</Label>
+              <Input
+                value={userForm.username}
+                disabled={Boolean(editingUser)}
+                onChange={(e) => setUserForm({ ...userForm, username: e.target.value })}
+              />
             </div>
-
+            <div>
+              <Label>Full Name</Label>
+              <Input value={userForm.name} onChange={(e) => setUserForm({ ...userForm, name: e.target.value })} />
+            </div>
+            <div>
+              <Label>Email</Label>
+              <Input value={userForm.email} onChange={(e) => setUserForm({ ...userForm, email: e.target.value })} />
+            </div>
+            <div>
+              <Label>{editingUser ? 'New Password (optional)' : 'Password'}</Label>
+              <Input
+                type="password"
+                value={userForm.password}
+                onChange={(e) => setUserForm({ ...userForm, password: e.target.value })}
+                placeholder={editingUser ? 'Leave blank to keep existing' : ''}
+              />
+            </div>
             <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <Label htmlFor="u-status" className="text-xs">Status</Label>
-                <Select 
-                  value={formData.status} 
-                  onValueChange={(val: any) => setFormData({ ...formData, status: val })}
+              <div>
+                <Label>Role</Label>
+                <Select value={userForm.roleId} onValueChange={handleRoleChangeInForm}>
+                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    {roles
+                      .filter((r) => isSuperAdmin || r.id !== 'super_admin')
+                      .map((r) => (
+                        <SelectItem key={r.id} value={r.id}>{r.name}</SelectItem>
+                      ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div>
+                <Label>Status</Label>
+                <Select
+                  value={userForm.status}
+                  onValueChange={(v: any) => setUserForm({ ...userForm, status: v })}
                 >
-                  <SelectTrigger id="u-status">
-                    <SelectValue placeholder="Status" />
-                  </SelectTrigger>
+                  <SelectTrigger><SelectValue /></SelectTrigger>
                   <SelectContent>
                     <SelectItem value="active">Active</SelectItem>
                     <SelectItem value="inactive">Inactive</SelectItem>
@@ -879,54 +821,181 @@ export default function UserManagement() {
                   </SelectContent>
                 </Select>
               </div>
-
-              <div className="space-y-1.5">
-                <Label htmlFor="u-pass" className="text-xs">
-                  {editingUser ? 'New Password (Optional)' : 'Password *'}
-                </Label>
-                <Input
-                  id="u-pass"
-                  type="password"
-                  value={formData.password}
-                  onChange={(e) => setFormData({ ...formData, password: e.target.value })}
-                  placeholder={editingUser ? 'Leave blank to keep' : '••••••••'}
-                  required={!editingUser}
-                />
-              </div>
             </div>
 
-            <DialogFooter className="pt-2">
-              <Button type="button" variant="outline" onClick={() => setDialogOpen(false)}>
-                Cancel
-              </Button>
-              <Button type="submit">
-                {editingUser ? 'Update Operator' : 'Create Operator'}
-              </Button>
-            </DialogFooter>
-          </form>
+            <div>
+              <Label>Assigned Plant</Label>
+              {isFormAllPlantsRole ? (
+                <Input
+                  value={isFormSuperAdmin ? 'All Plants (Super Admin has access to all plants)' : 'All Plants (Admin has access to all plants)'}
+                  disabled
+                  className="bg-muted text-muted-foreground"
+                />
+              ) : (
+                <Select
+                  value={userForm.plantId}
+                  disabled={!hasAllPlantsAccess}
+                  onValueChange={handlePlantChangeInForm}
+                >
+                  <SelectTrigger>
+                    <SelectValue placeholder="Select Plant" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {plants.map((p) => (
+                      <SelectItem key={p.id} value={p.id}>
+                        {p.name} ({p.code})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between pt-1">
+              <Label>Allow Print Images</Label>
+              <Switch
+                checked={userForm.allowPrintImages}
+                onCheckedChange={(v) => setUserForm({ ...userForm, allowPrintImages: v })}
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setUserDialogOpen(false)}>Cancel</Button>
+            <Button onClick={handleSaveUser}>Save User</Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 
-      {/* DELETE CONFIRM DIALOG */}
-      <Dialog open={deleteConfirmOpen} onOpenChange={setDeleteConfirmOpen}>
-        <DialogContent className="sm:max-w-sm bg-card border-border">
+      {/* CREATE / EDIT ROLE DIALOG */}
+      <Dialog open={roleDialogOpen} onOpenChange={setRoleDialogOpen}>
+        <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle className="text-destructive flex items-center gap-2">
-              <AlertCircle className="h-5 w-5" />
-              Confirm Delete
-            </DialogTitle>
-            <DialogDescription>
-              Are you sure you want to delete operator <strong>{userToDelete?.name}</strong> (@{userToDelete?.username})?
-              This will revoke all system terminal access.
-            </DialogDescription>
+            <DialogTitle>{editingRole ? `Edit Role: ${editingRole.name}` : 'Create Custom Role'}</DialogTitle>
+            <DialogDescription>Assign accessible module routes and granular tab/action permissions.</DialogDescription>
           </DialogHeader>
-          <DialogFooter className="pt-2">
-            <Button variant="outline" onClick={() => setDeleteConfirmOpen(false)}>
-              Cancel
-            </Button>
-            <Button variant="destructive" onClick={handleDeleteUser}>
-              Delete Operator
-            </Button>
+          <div className="space-y-4 py-2">
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <Label>Role Name</Label>
+                <Input value={roleForm.name} onChange={(e) => setRoleForm({ ...roleForm, name: e.target.value })} />
+              </div>
+              <div>
+                <Label>Color</Label>
+                <Select value={roleForm.color} onValueChange={(v) => setRoleForm({ ...roleForm, color: v })}>
+                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="blue">Blue</SelectItem>
+                    <SelectItem value="emerald">Emerald</SelectItem>
+                    <SelectItem value="amber">Amber</SelectItem>
+                    <SelectItem value="purple">Purple</SelectItem>
+                    <SelectItem value="rose">Rose</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="col-span-2">
+                <Label>Description</Label>
+                <Input value={roleForm.description} onChange={(e) => setRoleForm({ ...roleForm, description: e.target.value })} />
+              </div>
+            </div>
+
+            {/* Routes */}
+            <div className="space-y-2 border-t pt-3">
+              <div className="flex items-center justify-between">
+                <Label className="font-semibold">Accessible Routes (Modules)</Label>
+                <div className="space-x-2">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setRoleForm({ ...roleForm, modules: AVAILABLE_MODULES.map((m) => m.path) })}
+                  >
+                    Select All
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setRoleForm({ ...roleForm, modules: [] })}
+                  >
+                    Deselect All
+                  </Button>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {AVAILABLE_MODULES.map((m) => {
+                  const checked = roleForm.modules.includes(m.path);
+                  return (
+                    <label key={m.path} className="flex items-center gap-2 text-xs cursor-pointer">
+                      <Checkbox
+                        checked={checked}
+                        onCheckedChange={(v) => {
+                          const next = v
+                            ? [...roleForm.modules, m.path]
+                            : roleForm.modules.filter((x) => x !== m.path);
+                          setRoleForm({ ...roleForm, modules: next });
+                        }}
+                      />
+                      <span>{m.label}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Granular Permissions */}
+            <div className="space-y-2 border-t pt-3">
+              <div className="flex items-center justify-between">
+                <Label className="font-semibold">Granular Tab & Action Permissions</Label>
+                <div className="space-x-2">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() =>
+                      setRoleForm({
+                        ...roleForm,
+                        permissions: AVAILABLE_PERMISSIONS
+                          .filter((p) => isSuperAdmin || !p.superOnly)
+                          .map((p) => p.id),
+                      })
+                    }
+                  >
+                    Select All
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setRoleForm({ ...roleForm, permissions: [] })}
+                  >
+                    Deselect All
+                  </Button>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {AVAILABLE_PERMISSIONS.filter((p) => isSuperAdmin || !p.superOnly).map((p) => {
+                  const checked = roleForm.permissions.includes(p.id);
+                  return (
+                    <label key={p.id} className="flex items-center gap-2 text-xs cursor-pointer">
+                      <Checkbox
+                        checked={checked}
+                        onCheckedChange={(v) => {
+                          const next = v
+                            ? [...roleForm.permissions, p.id]
+                            : roleForm.permissions.filter((x) => x !== p.id);
+                          setRoleForm({ ...roleForm, permissions: next });
+                        }}
+                      />
+                      <span>{p.label}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setRoleDialogOpen(false)}>Cancel</Button>
+            <Button onClick={handleSaveRole}>Save Role</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

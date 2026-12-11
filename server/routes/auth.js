@@ -1,62 +1,74 @@
 import express from 'express';
 import { pool } from '../db.js';
 import { normalizeColor } from './roles.js';
-import { signJwt, verifyJwt, verifyPassword, isSuperAdminUser, getRequestUser } from '../auth-security.js';
+import usersRouter from './users.js';
+import rolesRouter from './roles.js';
+import cameraStreamService from '../camera-stream-service.js';
+import {
+  signSessionToken,
+  verifyPassword,
+  hashPassword,
+  getCallerRbacContext,
+  isSuperAdminContext,
+} from '../security.js';
 
 const router = express.Router();
 
-export { isSuperAdminUser, getRequestUser };
+function parseJsonArray(val) {
+  if (Array.isArray(val)) return val;
+  if (typeof val === 'string') {
+    try {
+      const parsed = JSON.parse(val);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
 
 export const formatUserWithRole = (userRow, roleRow) => {
   const normColor = normalizeColor(roleRow ? roleRow.color : userRow.role_color);
   const roleId = roleRow ? roleRow.id : userRow.role_id;
-  const isGlobal = roleId === 'super_admin' || (roleId === 'admin' && (!userRow.plant_id || userRow.plant_id === 'all'));
+  const roleObj = {
+    id: roleId,
+    name: roleRow ? roleRow.name : userRow.role_name,
+    description: roleRow ? roleRow.description || '' : '',
+    color: normColor,
+    modules: roleRow ? parseJsonArray(roleRow.modules) : [],
+    permissions: roleRow ? parseJsonArray(roleRow.permissions) : [],
+    isSystem: roleRow ? Boolean(roleRow.is_system ?? true) : true,
+  };
+  const isSuper = isSuperAdminContext(userRow, roleObj);
+  const hasAllPlants = isSuper || String(roleId || '').toLowerCase() === 'admin' || userRow.plant_id === 'all';
+
   return {
-    id: userRow.id,
-    username: userRow.username,
-    name: userRow.name,
-    email: userRow.email,
-    phone: userRow.phone,
-    department: userRow.department,
-    shift: userRow.shift,
-    status: userRow.status,
-    avatar: userRow.avatar,
-    lastLogin: userRow.last_login,
-    plantId: isGlobal ? 'all' : (userRow.plant_id || 'PL01'),
-    plantName: isGlobal ? 'All Plants (Super Admin)' : (userRow.plant_name || 'Plant 01 • Shamshabad Central'),
-    roleId,
-    roleName: roleRow ? roleRow.name : userRow.role_name,
-    roleColor: normColor,
-    role: {
-      id: roleId,
-      name: roleRow ? roleRow.name : userRow.role_name,
-      description: roleRow ? roleRow.description : '',
-      color: normColor,
-      modules: roleRow ? (typeof roleRow.modules === 'string' ? JSON.parse(roleRow.modules) : roleRow.modules) : [],
-      permissions: roleRow ? (typeof roleRow.permissions === 'string' ? JSON.parse(roleRow.permissions) : roleRow.permissions) : []
-    }
+    user: {
+      id: userRow.id,
+      username: userRow.username,
+      name: userRow.name,
+      email: userRow.email,
+      phone: userRow.phone || '',
+      department: userRow.department || '',
+      shift: userRow.shift || '',
+      status: userRow.status || 'active',
+      avatar: userRow.avatar || null,
+      allowPrintImages: Boolean(userRow.allow_print_images),
+      lastLogin: userRow.last_login,
+      plantId: hasAllPlants ? 'all' : (userRow.plant_id || 'PL01'),
+      plantName: isSuper ? 'All Plants (Super Admin)' : hasAllPlants ? 'All Plants' : (userRow.plant_name || 'Plant 01 • Shamshabad Central'),
+      roleId,
+      roleName: roleObj.name,
+      roleColor: normColor,
+      role: roleObj,
+    },
+    role: roleObj,
   };
 };
 
-/**
- * Authentication Middleware for protecting sensitive routes
- */
-export const requireAuth = (req, res, next) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Authentication required. Authorization header missing.' });
-  }
-
-  const token = authHeader.substring(7);
-  const result = verifyJwt(token);
-
-  if (!result.valid) {
-    return res.status(401).json({ error: result.error || 'Invalid or expired authentication session' });
-  }
-
-  req.user = result.payload;
-  next();
-};
+// Mount /api/auth/users and /api/auth/roles
+router.use('/users', usersRouter);
+router.use('/roles', rolesRouter);
 
 // POST /api/auth/login
 router.post('/login', async (req, res) => {
@@ -67,32 +79,33 @@ router.post('/login', async (req, res) => {
     let userQuery = '';
     let params = [];
 
-    // Support 1-click role demo login in development ONLY
-    if (roleId) {
+    if (roleId && !username) {
       if (isProd) {
         return res.status(403).json({
-          error: '1-Click demo role login is disabled in production environment. Please provide your corporate operator credentials.'
+          error: '1-Click demo role login is disabled in production. Please enter username and password.',
         });
       }
       userQuery = `
-        SELECT u.*, r.id as r_id, r.name as r_name, r.description as r_desc, r.color as r_color, r.modules as r_modules, r.permissions as r_perms 
-        FROM users u 
-        LEFT JOIN roles r ON u.role_id = r.id 
-        WHERE u.role_id = ? AND u.status = "active" 
+        SELECT u.*, r.id as r_id, r.name as r_name, r.description as r_desc,
+               r.color as r_color, r.modules as r_modules, r.permissions as r_perms, r.is_system as r_is_system
+        FROM users u
+        LEFT JOIN roles r ON u.role_id = r.id
+        WHERE u.role_id = ? AND u.status = 'active'
         LIMIT 1
       `;
       params = [roleId];
     } else if (username) {
       userQuery = `
-        SELECT u.*, r.id as r_id, r.name as r_name, r.description as r_desc, r.color as r_color, r.modules as r_modules, r.permissions as r_perms 
-        FROM users u 
-        LEFT JOIN roles r ON u.role_id = r.id 
-        WHERE (u.username = ? OR u.email = ?) 
+        SELECT u.*, r.id as r_id, r.name as r_name, r.description as r_desc,
+               r.color as r_color, r.modules as r_modules, r.permissions as r_perms, r.is_system as r_is_system
+        FROM users u
+        LEFT JOIN roles r ON u.role_id = r.id
+        WHERE (u.username = ? OR u.email = ?)
         LIMIT 1
       `;
-      params = [username, username];
+      params = [String(username).trim(), String(username).trim()];
     } else {
-      return res.status(400).json({ error: 'Username or roleId is required' });
+      return res.status(400).json({ error: 'Username or email and password are required.' });
     }
 
     const [rows] = await pool.query(userQuery, params);
@@ -100,117 +113,85 @@ router.post('/login', async (req, res) => {
       return res.status(401).json({ error: 'Invalid login details' });
     }
 
-    const user = rows[0];
+    const userRow = rows[0];
 
-    // 1. Cryptographic Security Password Verification
-    if (!roleId) {
-      const isValid = verifyPassword(password, user.password_hash);
+    if (!roleId || username) {
+      const isValid = verifyPassword(password, userRow.password_hash);
       if (!isValid) {
         await pool.query(
-          `INSERT INTO audit_logs (id, module, action, entity_id, entity_type, performed_by, details, severity)
-           VALUES (?, 'AUTH', 'LOGIN_FAILED', ?, 'USER', ?, ?, 'warning')`,
+          `INSERT INTO audit_logs (id, module, action, entity_id, entity_type, performed_by, details, severity, user_id, user_name, status)
+           VALUES (?, 'auth', 'LOGIN_FAILED', ?, 'USER', ?, ?, 'warning', ?, ?, 'FAILED')`,
           [
-            `AUD-${Date.now()}-${Math.floor(Math.random()*1000)}`,
-            user.id,
-            JSON.stringify({ userId: user.id, username: user.username }),
-            `Failed authentication attempt for username '${user.username}'`
+            `AUD-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+            userRow.id,
+            JSON.stringify({ id: userRow.id, name: userRow.name, role: userRow.role_name }),
+            `Failed login attempt for '${userRow.username}'`,
+            userRow.id,
+            userRow.name,
           ]
         ).catch(() => {});
         return res.status(401).json({ error: 'Invalid login details' });
       }
     }
 
-    // 2. Operating Plant Terminal Verification
-    // All 3 details (Operating Plant Terminal, Operator ID / Username, and Security Password) must match
-    if (plantId) {
-      const userPlantId = user.plant_id || 'PL01';
-      // If user is restricted to a specific plant terminal (not global 'all'), enforce exact match
+    if (userRow.status !== 'active') {
+      return res.status(403).json({
+        error: `Account is ${userRow.status}. Please contact your system administrator.`,
+      });
+    }
+
+    // Plant check if plantId explicitly passed
+    const roleObj = {
+      id: userRow.r_id || userRow.role_id,
+      name: userRow.r_name || userRow.role_name,
+      description: userRow.r_desc,
+      color: userRow.r_color || 'blue',
+      modules: userRow.r_modules,
+      permissions: userRow.r_perms,
+      is_system: userRow.r_is_system,
+    };
+    const isSuper = isSuperAdminContext(userRow, {
+      id: roleObj.id,
+      permissions: parseJsonArray(roleObj.permissions),
+    });
+    const hasAllPlants = isSuper || String(roleObj.id || '').toLowerCase() === 'admin' || userRow.plant_id === 'all';
+
+    if (plantId && !hasAllPlants) {
+      const userPlantId = userRow.plant_id || 'PL01';
       if (userPlantId !== 'all' && userPlantId !== plantId) {
-        let assignedPlantName = user.plant_name;
-        if (!assignedPlantName) {
-          const [pRows] = await pool.query('SELECT name FROM plants WHERE id = ?', [userPlantId]).catch(() => [[]]);
-          if (pRows && pRows.length > 0) assignedPlantName = pRows[0].name;
-        }
-
-        let requestedPlantName = plantId;
-        const [rRows] = await pool.query('SELECT name FROM plants WHERE id = ?', [plantId]).catch(() => [[]]);
-        if (rRows && rRows.length > 0) requestedPlantName = rRows[0].name;
-
-        await pool.query(
-          `INSERT INTO audit_logs (id, module, action, entity_id, entity_type, performed_by, details, severity)
-           VALUES (?, 'AUTH', 'LOGIN_TERMINAL_MISMATCH', ?, 'USER', ?, ?, 'warning')`,
-          [
-            `AUD-${Date.now()}-${Math.floor(Math.random()*1000)}`,
-            user.id,
-            JSON.stringify({ userId: user.id, username: user.username, selectedPlant: plantId, assignedPlant: userPlantId }),
-            `Operating Plant Terminal mismatch: Operator '${user.username}' attempted to log into '${requestedPlantName}' but is designated to '${assignedPlantName || userPlantId}'`
-          ]
-        ).catch(() => {});
-
-        return res.status(401).json({ 
-          error: 'Invalid login details' 
-        });
+        return res.status(401).json({ error: 'Invalid login details for selected plant terminal' });
       }
     }
 
-    if (user.status !== 'active') {
-      return res.status(403).json({ error: 'User account has been deactivated. Please contact plant administrator.' });
-    }
+    await pool.query('UPDATE users SET last_login = NOW() WHERE id = ?', [userRow.id]);
 
-    // Update last_login
-    await pool.query('UPDATE users SET last_login = NOW() WHERE id = ?', [user.id]);
+    const { user, role } = formatUserWithRole(userRow, roleObj);
 
-    const roleObj = {
-      id: user.r_id || user.role_id,
-      name: user.r_name || user.role_name,
-      description: user.r_desc,
-      color: user.r_color || 'blue',
-      modules: user.r_modules,
-      permissions: user.r_perms
-    };
-
-    const formatted = formatUserWithRole(user, roleObj);
-    // Preserve 'all' for Super Admin; bind Plant Users / Operators strictly to their assigned plant
-    if (!isSuperAdminUser(user)) {
-      formatted.plantId = user.plant_id || plantId || 'PL01';
-    } else {
-      formatted.plantId = 'all';
-      formatted.plantName = 'All Plants (Super Admin)';
-    }
-
-    // Audit log successful login
     await pool.query(
-      `INSERT INTO audit_logs (id, module, action, entity_id, entity_type, performed_by, details, severity)
-       VALUES (?, 'AUTH', 'USER_LOGIN', ?, 'USER', ?, ?, 'info')`,
+      `INSERT INTO audit_logs (id, module, action, entity_id, entity_type, performed_by, details, severity, user_id, user_name, status)
+       VALUES (?, 'auth', 'LOGIN', ?, 'USER', ?, ?, 'info', ?, ?, 'SUCCESS')`,
       [
-        `AUD-${Date.now()}-${Math.floor(Math.random()*1000)}`,
+        `AUD-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
         user.id,
-        JSON.stringify({ userId: user.id, username: user.username, role: formatted.roleName, plantId: formatted.plantId }),
-        `Operator '${user.name}' signed in as '${formatted.roleName}' at Terminal [${formatted.plantName || formatted.plantId}]`
+        JSON.stringify({ id: user.id, name: user.name, role: role.name }),
+        `User '${user.username}' signed in with role '${role.name}'`,
+        user.id,
+        user.name,
       ]
     ).catch(() => {});
 
-    // Issue Cryptographically Signed HS256 JWT Token (8-Hour Shift Expiry)
-    const tokenPayload = {
+    const token = signSessionToken({
       userId: user.id,
       username: user.username,
-      name: user.name,
-      roleId: formatted.roleId,
-      roleName: formatted.roleName,
-      department: user.department,
-      shift: user.shift,
-      plantId: formatted.plantId,
-      plantName: formatted.plantName
-    };
-
-    const token = signJwt(tokenPayload);
+      roleId: role.id,
+      plantId: user.plantId,
+    });
 
     res.json({
       success: true,
-      user: formatted,
       token,
-      expiresInSeconds: 28800, // 8 Hours
-      message: `Welcome back, ${user.name}`
+      user,
+      role,
     });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -220,109 +201,125 @@ router.post('/login', async (req, res) => {
 // GET /api/auth/me
 router.get('/me', async (req, res) => {
   try {
-    const authHeader = req.headers.authorization;
-    const userIdHeader = req.headers['x-user-id'];
-    const isProd = process.env.NODE_ENV === 'production';
-
-    let userId = userIdHeader;
-
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      const token = authHeader.substring(7);
-      const verifyResult = verifyJwt(token);
-
-      if (verifyResult.valid && verifyResult.payload) {
-        userId = verifyResult.payload.userId;
-      } else if (isProd) {
-        return res.status(401).json({ error: verifyResult.error || 'Invalid or expired shift session' });
-      }
+    const ctx = req.rbac || (await getCallerRbacContext(req));
+    if (!ctx) {
+      return res.status(401).json({ error: 'Authentication required.' });
     }
 
-    if (!userId) {
-      if (isProd) {
-        return res.status(401).json({ error: 'Authentication required. No active session found.' });
-      }
-      // Development fallback profile
-      userId = 'USR-SUPER-001';
-    }
-
-    let [rows] = await pool.query(
-      `SELECT u.*, r.id as r_id, r.name as r_name, r.description as r_desc, r.color as r_color, r.modules as r_modules, r.permissions as r_perms 
-       FROM users u LEFT JOIN roles r ON u.role_id = r.id WHERE u.id = ?`,
-      [userId]
-    );
-
-    if (rows.length === 0 && userId === 'USR-SUPER-001') {
-      [rows] = await pool.query(
-        `SELECT u.*, r.id as r_id, r.name as r_name, r.description as r_desc, r.color as r_color, r.modules as r_modules, r.permissions as r_perms 
-         FROM users u LEFT JOIN roles r ON u.role_id = r.id WHERE u.id = 'USR-001'`
-      );
-    }
-
-    if (rows.length === 0) return res.status(404).json({ error: 'User session not found' });
-
-    const user = rows[0];
-    const roleObj = {
-      id: user.r_id || user.role_id,
-      name: user.r_name || user.role_name,
-      description: user.r_desc,
-      color: user.r_color || 'blue',
-      modules: user.r_modules,
-      permissions: user.r_perms
-    };
-
-    const formatted = formatUserWithRole(user, roleObj);
+    const { user, role } = formatUserWithRole(ctx.user, ctx.role);
     res.json({
       success: true,
-      user: formatted,
-      ...formatted
+      user,
+      role,
     });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-// GET /api/auth/demo-users
+// POST /api/auth/logout
+router.post('/logout', async (req, res) => {
+  try {
+    const ctx = req.rbac || (await getCallerRbacContext(req));
+    if (typeof cameraStreamService?.disconnectAllMjpegClients === 'function') {
+      cameraStreamService.disconnectAllMjpegClients();
+    }
+
+    if (ctx?.user) {
+      await pool.query(
+        `INSERT INTO audit_logs (id, module, action, entity_id, entity_type, performed_by, details, severity, user_id, user_name, status)
+         VALUES (?, 'auth', 'LOGOUT', ?, 'USER', ?, ?, 'info', ?, ?, 'SUCCESS')`,
+        [
+          `AUD-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+          ctx.user.id,
+          JSON.stringify({ id: ctx.user.id, name: ctx.user.name, role: ctx.role?.name || ctx.user.role_name }),
+          `User '${ctx.user.username}' logged out`,
+          ctx.user.id,
+          ctx.user.name,
+        ]
+      ).catch(() => {});
+    }
+
+    res.json({ success: true, message: 'Logged out successfully' });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// POST /api/auth/change-password
+router.post('/change-password', async (req, res) => {
+  try {
+    const ctx = req.rbac || (await getCallerRbacContext(req));
+    if (!ctx) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+
+    const { currentPassword, newPassword } = req.body;
+    if (!currentPassword || !newPassword) {
+      return res.status(400).json({ error: 'Current password and new password are required.' });
+    }
+    if (String(newPassword).length < 6) {
+      return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+    }
+
+    const valid = verifyPassword(currentPassword, ctx.user.password_hash);
+    if (!valid) {
+      return res.status(400).json({ error: 'Current password is incorrect.' });
+    }
+
+    const newHash = hashPassword(newPassword);
+    await pool.query('UPDATE users SET password_hash = ? WHERE id = ?', [newHash, ctx.user.id]);
+
+    await pool.query(
+      `INSERT INTO audit_logs (id, module, action, entity_id, entity_type, performed_by, details, severity, user_id, user_name, status)
+       VALUES (?, 'auth', 'PASSWORD_CHANGE', ?, 'USER', ?, ?, 'info', ?, ?, 'SUCCESS')`,
+      [
+        `AUD-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        ctx.user.id,
+        JSON.stringify({ id: ctx.user.id, name: ctx.user.name, role: ctx.role?.name || ctx.user.role_name }),
+        `User '${ctx.user.username}' changed their password`,
+        ctx.user.id,
+        ctx.user.name,
+      ]
+    ).catch(() => {});
+
+    res.json({ success: true, message: 'Password updated successfully' });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// GET /api/auth/demo-users (dev only)
 router.get('/demo-users', async (req, res) => {
   try {
-    // Prohibit exposing demo user accounts in production environment
     if (process.env.NODE_ENV === 'production') {
       return res.json([]);
     }
-
     const [rows] = await pool.query(`
       SELECT u.id, u.username, u.name, u.email, u.role_id, u.role_name, u.plant_id, u.plant_name, u.department, u.shift, u.avatar,
-             r.color as role_color, r.description as role_description, r.modules as role_modules
+             r.color as role_color, r.description as role_description
       FROM users u
       LEFT JOIN roles r ON u.role_id = r.id
-      WHERE u.status = 'active' AND u.role_id IN ('super_admin', 'plant_user', 'admin', 'weighbridge_operator')
-      ORDER BY u.id ASC
+      WHERE u.status = 'active'
+      ORDER BY u.created_at ASC
     `);
-
-    const demoUsers = rows.map(r => {
-      const isSuper = isSuperAdminUser(r);
-      return {
+    res.json(
+      rows.map((r) => ({
         id: r.id,
         username: r.username,
         name: r.name,
         email: r.email,
         roleId: r.role_id,
-        roleName: isSuper ? 'Super Admin' : (r.role_id === 'plant_user' ? 'Plant User' : 'Weighbridge In-charge / Operator'),
-        roleColor: r.role_color || (isSuper ? '#8b5cf6' : r.role_id === 'plant_user' ? '#3b82f6' : '#10b981'),
-        roleDescription: r.role_description || (isSuper
-          ? 'All modules across all plants with plant creation, user management, and device configuration'
-          : r.role_id === 'plant_user'
-            ? 'Gate Monitor, Weighbridge, and Plant User Management for assigned plant'
-            : 'Gate Monitor and Weighbridge live feeds, tare & gross weight capture'),
+        roleName: r.role_name,
+        roleColor: normalizeColor(r.role_color),
+        roleDescription: r.role_description || '',
         department: r.department,
         shift: r.shift,
         avatar: r.avatar,
-        plantId: isSuper ? 'all' : (r.plant_id || 'PL01'),
-        plantName: isSuper ? 'All Plants (Super Admin)' : (r.plant_name || 'Plant 01 • Shamshabad Central'),
-        moduleCount: isSuper ? 5 : r.role_id === 'plant_user' ? 3 : 2
-      };
-    });
-
-    res.json(demoUsers);
+        plantId: r.plant_id || 'PL01',
+        plantName: r.plant_name || 'Plant 01 • Shamshabad Central',
+      }))
+    );
   } catch (error) {
     res.status(500).json({ error: error.message });
   }

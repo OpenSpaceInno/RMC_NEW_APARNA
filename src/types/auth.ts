@@ -24,6 +24,7 @@ export interface User {
   shift?: string;
   status: 'active' | 'inactive' | 'suspended';
   avatar?: string;
+  allowPrintImages?: boolean;
   plantId?: string;
   plantName?: string;
   lastLogin?: string;
@@ -59,6 +60,7 @@ export interface LoginCredentials {
 export interface AuthResponse {
   success: boolean;
   user: User;
+  role?: Role;
   token: string;
   message?: string;
 }

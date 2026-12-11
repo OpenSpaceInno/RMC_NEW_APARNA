@@ -10,6 +10,7 @@ interface ProtectedRouteProps {
   children: React.ReactNode;
   requiredPath?: string;
   requiredRole?: string;
+  strictRole?: boolean;
   requiredPermission?: string;
 }
 
@@ -17,6 +18,7 @@ export function ProtectedRoute({
   children, 
   requiredPath, 
   requiredRole, 
+  strictRole = false,
   requiredPermission 
 }: ProtectedRouteProps) {
   const { user, role, isAuthenticated, isSuperAdmin, isLoading, hasAccess, hasPermission } = useAuth();
@@ -45,7 +47,9 @@ export function ProtectedRoute({
   const authorizedByPath = hasAccess(checkPath);
 
   // Check specific role requirement if specified
-  const authorizedByRole = requiredRole ? (user.roleId === requiredRole || isSuperAdmin) : true;
+  const authorizedByRole = requiredRole
+    ? (user.roleId === requiredRole || (!strictRole && isSuperAdmin))
+    : true;
 
   // Check specific permission if specified
   const authorizedByPermission = requiredPermission ? hasPermission(requiredPermission) : true;
@@ -109,10 +113,10 @@ export function ProtectedRoute({
             <Button 
               variant="outline" 
               className="w-full gap-2 text-xs"
-              onClick={() => navigate('/gate-monitor')}
+              onClick={() => navigate('/')}
             >
               <Home className="h-3.5 w-3.5" />
-              Return to Gate Monitor
+              Return to Home
             </Button>
           </CardFooter>
         </Card>

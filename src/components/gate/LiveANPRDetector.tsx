@@ -211,25 +211,6 @@ export function LiveANPRDetector({
     <>
       {/* Hidden canvas for frame capture */}
       <canvas ref={canvasRef} style={{ display: 'none' }} />
-
-      {/* Detection status overlay on camera video */}
-      <div className="absolute bottom-3 right-3 bg-black/80 backdrop-blur-md border border-white/10 rounded-md px-3 py-1.5 flex items-center gap-2.5 shadow-lg pointer-events-none z-10">
-        <div className="flex items-center gap-1.5">
-          <span className={`h-2 w-2 rounded-full ${isProcessing ? 'bg-amber-400 animate-ping' : lastDetection ? 'bg-emerald-400' : 'bg-primary/70'} mr-0.5`} />
-          <span className="text-[11px] font-mono text-white/90">
-            {isProcessing ? 'Scanning...' : 'ANPR Watcher'}
-          </span>
-        </div>
-
-        {lastDetection && (
-          <div className="flex items-center gap-1.5 text-[11px] font-mono font-bold text-emerald-400 border-l border-white/20 pl-2">
-            <span className="text-white/60 font-normal">In View:</span>
-            <span className="bg-emerald-500/20 px-1.5 py-0.5 rounded border border-emerald-500/30">
-              {lastDetection.plate}
-            </span>
-          </div>
-        )}
-      </div>
     </>
   );
 }

@@ -1,7 +1,5 @@
 import { useState, useEffect } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -11,18 +9,14 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { 
-  Zap, 
   Camera, 
   RefreshCw, 
   CheckCircle2, 
-  RotateCcw, 
   Eye, 
   Maximize2,
   FileCheck2,
-  ShieldCheck,
   Car
 } from "lucide-react";
-import { toast } from "sonner";
 
 export interface FtpUploadRecord {
   remotePath: string;
@@ -75,34 +69,10 @@ export function SimplePlateDisplay({
     setDisplayImageUrl(capturedImage || null);
   }, [capturedImage]);
 
-  const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const val = e.target.value.toUpperCase();
-    setCurrentPlate(val);
-    onPlateChange?.(val);
-  };
-
-  const handleConfirmEntry = () => {
-    if (!currentPlate.trim()) {
-      toast.error("Please enter or verify a vehicle license plate number.");
-      return;
-    }
-    toast.success(`Vehicle ${currentPlate} Verified!`, {
-      description: `Gate barrier open command sent at ${new Date().toLocaleTimeString()}`,
-    });
-  };
-
-  const handleClear = () => {
-    setCurrentPlate("");
-    setDisplayImageUrl(null);
-    onPlateChange?.("");
-    onClear?.();
-    toast.info("Cleared plate. Ready for next incoming vehicle.");
-  };
-
   const handleImageError = () => {
-    // If the image fails with a relative path, retry directly against the backend server port 3001
     if (displayImageUrl && displayImageUrl.startsWith('/api')) {
-      const fallbackUrl = `http://localhost:3001${displayImageUrl}`;
+      const apiBase = (import.meta.env.VITE_API_URL || 'http://localhost:3002/api').replace(/\/api$/, '');
+      const fallbackUrl = `${apiBase}${displayImageUrl}`;
       if (displayImageUrl !== fallbackUrl) {
         setDisplayImageUrl(fallbackUrl);
       }
@@ -167,7 +137,7 @@ export function SimplePlateDisplay({
                   )}
                 </h4>
                 <p className="text-xs text-muted-foreground">
-                  Real-time evidence photograph captured automatically by camera and verified in FTP
+                  Latest vehicle snapshot loaded automatically from this plant&apos;s Entry Gate FTP folder
                 </p>
               </div>
             </div>
@@ -223,7 +193,7 @@ export function SimplePlateDisplay({
                       Detected Vehicle No
                     </span>
                     <span className="font-mono text-base font-bold text-emerald-600 dark:text-emerald-400 truncate block">
-                      {currentPlate || 'Detecting...'}
+                      {currentPlate || 'Awaiting Plate'}
                     </span>
                   </div>
 
@@ -291,74 +261,6 @@ export function SimplePlateDisplay({
                 Click <strong className="text-foreground">"Get Vehicle Number"</strong> to retrieve the latest arriving vehicle evidence snapshot from FTP, or wait for camera ANPR auto-detection.
               </p>
             </div>
-          )}
-        </div>
-
-        {/* ============================================================== */}
-        {/* VEHICLE REGISTRATION NUMBER INPUT & CONFIRMATION ACTION       */}
-        {/* ============================================================== */}
-        <div className="space-y-2">
-          <div className="flex items-center justify-between">
-            <Label htmlFor="plateNumber" className="text-sm font-semibold flex items-center gap-1.5">
-              <span>Vehicle Registration Number</span>
-              <span className="text-xs font-normal text-muted-foreground">(Editable for verification)</span>
-            </Label>
-            {currentPlate && (
-              <Button 
-                variant="ghost" 
-                size="sm" 
-                onClick={handleClear}
-                className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground cursor-pointer"
-              >
-                <RotateCcw className="h-3 w-3 mr-1" />
-                Clear
-              </Button>
-            )}
-          </div>
-
-          <div className="flex flex-col sm:flex-row gap-3">
-            <Input
-              id="plateNumber"
-              value={currentPlate}
-              onChange={handleInputChange}
-              placeholder="Auto-reading vehicle plate from camera FTP..."
-              className="font-mono text-2xl font-bold text-center bg-muted h-14 tracking-wider flex-1 border-primary/30 focus-visible:ring-primary"
-            />
-
-            {/* "Allow Gate In" Button */}
-            <Button
-              size="lg"
-              className="h-14 px-8 bg-emerald-600 hover:bg-emerald-700 text-white font-bold gap-2 text-base shadow-md cursor-pointer shrink-0"
-              onClick={handleConfirmEntry}
-              disabled={!currentPlate.trim()}
-            >
-              <CheckCircle2 className="h-5 w-5" />
-              Allow Gate In
-            </Button>
-          </div>
-
-          {/* Status helper text */}
-          {isAnprCamera ? (
-            currentPlate ? (
-              <p className="text-xs text-muted-foreground flex items-center gap-2 pt-1">
-                <ShieldCheck className="h-4 w-4 text-emerald-500" />
-                <span>
-                  Vehicle number <span className="font-mono font-bold text-foreground">{currentPlate}</span> matched with captured camera snapshot. Verify details and click <span className="font-semibold text-emerald-600 dark:text-emerald-400">"Allow Gate In"</span>.
-                </span>
-              </p>
-            ) : (
-              <p className="text-xs text-muted-foreground flex items-center gap-2 pt-1">
-                <Zap className="h-3.5 w-3.5 text-amber-500 animate-pulse" />
-                <span>
-                  Watching camera FTP path for vehicle arrival files. Click <span className="font-semibold text-foreground">"Get Vehicle Number"</span> to check immediately.
-                </span>
-              </p>
-            )
-          ) : (
-            <p className="text-xs text-muted-foreground flex items-center gap-2 pt-1">
-              <Camera className="h-3.5 w-3.5 text-muted-foreground" />
-              <span>Viewing overview camera. Switch to an ANPR camera to enable automated plate detection.</span>
-            </p>
           )}
         </div>
       </CardContent>

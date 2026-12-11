@@ -420,7 +420,7 @@ export default function Reports() {
                 {isSuperAdminOrPlantHead ? (
                   <Badge variant="secondary" className="font-mono text-xs gap-1 border border-primary/30">
                     <Sparkles className="h-3 w-3 text-amber-500" />
-                    Super Admin / Plant Head
+                    Super Admin / Admin
                   </Badge>
                 ) : (
                   <Badge variant="secondary" className={`font-mono text-xs gap-1 border ${activePersonaConfig.badgeBg}`}>
@@ -455,7 +455,7 @@ export default function Reports() {
         </div>
       </div>
 
-      {/* 2. PERSONA SELECTOR TABS (SHOWN ONLY TO SUPER ADMIN / PLANT HEAD) */}
+      {/* 2. PERSONA SELECTOR TABS (SHOWN ONLY TO SUPER ADMIN / ADMIN) */}
       {isSuperAdminOrPlantHead ? (
         <div className="space-y-2 p-3.5 rounded-xl border border-amber-500/20 bg-amber-500/5 animate-in fade-in duration-200">
           <div className="flex items-center justify-between">
@@ -463,7 +463,7 @@ export default function Reports() {
               <Layers className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
               <span>Select Persona View:</span>
               <span className="text-[10px] font-normal normal-case text-muted-foreground ml-1">
-                (Visible to Super Admin / Plant Head only)
+                (Visible to Super Admin / Admin only)
               </span>
             </div>
             <Badge variant="outline" className="text-[10px] bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30 gap-1 font-mono">
@@ -498,7 +498,7 @@ export default function Reports() {
               }`}
             >
               <Sparkles className="h-3.5 w-3.5 text-amber-400" />
-              <span>Executive / Plant Head</span>
+              <span>Executive / Admin</span>
             </Button>
 
             <div className="h-5 w-px bg-border/60 mx-1 shrink-0" />

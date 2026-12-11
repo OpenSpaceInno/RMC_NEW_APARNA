@@ -59,6 +59,11 @@ export function LiveFeedViewer({
   const [feedMode, setFeedMode] = useState<'rtsp' | 'simulated'>('rtsp');
   const [reconnectCount, setReconnectCount] = useState(0);
   const [currentTime, setCurrentTime] = useState(new Date().toLocaleTimeString());
+  const manualSimulatedRef = useRef(false);
+  const streamStatusRef = useRef(streamStatus);
+  useEffect(() => {
+    streamStatusRef.current = streamStatus;
+  }, [streamStatus]);
   
   // Diagnostic state
   const [checkingDiag, setCheckingDiag] = useState(false);
@@ -230,14 +235,14 @@ export function LiveFeedViewer({
 
   // Connect HLS Stream (with dual stream fallback & robust timeouts)
   const connectHlsStream = useCallback(() => {
-    if (feedMode === 'simulated') return;
-    if (!videoRef.current) return;
+    if (feedMode === 'simulated') return () => {};
+    if (!videoRef.current) return () => {};
 
     const video = videoRef.current;
     setStreamStatus('connecting');
 
     if (hlsRef.current) {
-      hlsRef.current.destroy();
+      try { hlsRef.current.destroy(); } catch {}
       hlsRef.current = null;
     }
 
@@ -268,17 +273,16 @@ export function LiveFeedViewer({
       urlOrPair: { primaryUrl, alternateUrl },
       onConnected: () => {
         stopSimulation();
-        setFeedMode('live');
         setStreamStatus('connected');
       },
       onError: () => {
-        if (feedMode !== 'live') {
+        if (streamStatusRef.current !== 'connected') {
           startSimulation();
           setFeedMode('simulated');
           setStreamStatus('simulated');
         }
       },
-      timeoutMs: 12000,
+      timeoutMs: 15000,
       autoReconnect: true,
     });
 
@@ -287,13 +291,50 @@ export function LiveFeedViewer({
     };
   }, [rtspConfig?.hlsProxyUrl, camera.id, feedMode, startSimulation, stopSimulation]);
 
+  // Continuous background auto-recovery: if fallback simulated mode engaged while FFmpeg was warming up,
+  // poll the HLS playlist every 5s and automatically switch back to the live physical camera stream as soon as ready.
   useEffect(() => {
-    if (feedMode === 'rtsp') {
-      connectHlsStream();
-    }
+    if (feedMode !== 'simulated' || manualSimulatedRef.current) return;
+    const defaultStream =
+      camera.id === 'cam_gate_1'
+        ? 'live_cam1'
+        : camera.id === 'cam_gate_2' || camera.id === 'cam_gate_3'
+        ? 'live_cam2'
+        : camera.id.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'live_cam1';
+    const checkUrl = resolveCameraHlsUrl(rtspConfig?.hlsProxyUrl || `/hls/${defaultStream}/index.m3u8`, defaultStream);
+
+    let cancelled = false;
+    const interval = setInterval(async () => {
+      if (cancelled || manualSimulatedRef.current) return;
+      try {
+        const res = await fetch(checkUrl, { method: 'GET', cache: 'no-store' });
+        if (res.ok) {
+          const txt = await res.text();
+          if (txt.includes('#EXTM3U') && !cancelled) {
+            stopSimulation();
+            setFeedMode('rtsp');
+            setStreamStatus('connecting');
+            setReconnectCount((prev) => prev + 1);
+          }
+        }
+      } catch {
+        // camera still warming up or offline
+      }
+    }, 5000);
+
     return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [feedMode, camera.id, rtspConfig?.hlsProxyUrl, stopSimulation]);
+
+  useEffect(() => {
+    if (feedMode !== 'rtsp') return;
+    const cleanup = connectHlsStream();
+    return () => {
+      cleanup?.();
       if (hlsRef.current) {
-        hlsRef.current.destroy();
+        try { hlsRef.current.destroy(); } catch {}
         hlsRef.current = null;
       }
     };
@@ -301,6 +342,7 @@ export function LiveFeedViewer({
 
   // Activate Simulated Live Preview Feed
   const handleStartSimulation = () => {
+    manualSimulatedRef.current = true;
     if (hlsRef.current) {
       hlsRef.current.destroy();
       hlsRef.current = null;
@@ -313,6 +355,7 @@ export function LiveFeedViewer({
 
   // Switch back to Physical RTSP stream
   const handleSwitchToRTSP = () => {
+    manualSimulatedRef.current = false;
     stopSimulation();
     setFeedMode('rtsp');
     setStreamStatus('connecting');
@@ -434,149 +477,57 @@ export function LiveFeedViewer({
           <div className="flex items-center gap-2">
             <Radio className="h-4 w-4 text-emerald-500 animate-pulse" />
             <CardTitle className="text-base font-semibold">{camera.name}</CardTitle>
-            {isAnprCamera ? (
-              <Badge variant="outline" className="text-[10px] bg-primary/10 border-primary/30 text-primary font-mono py-0 h-5">
-                ANPR CAMERA
-              </Badge>
-            ) : (
-              <Badge variant="outline" className="text-[10px] bg-muted/60 border-muted text-muted-foreground font-mono py-0 h-5">
-                OVERVIEW
-              </Badge>
-            )}
-          </div>
-          <div className="flex items-center gap-2">
-            {streamStatus === 'connected' ? (
-              <Badge className="bg-emerald-500/20 text-emerald-400 border-emerald-500/30 gap-1 font-mono">
-                <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
-                RTSP LIVE
-              </Badge>
-            ) : streamStatus === 'simulated' ? (
-              <Badge 
-                className="bg-sky-500/20 text-sky-400 border-sky-500/30 gap-1 font-mono cursor-pointer hover:bg-sky-500/30 transition-colors"
-                onClick={handleSwitchToRTSP}
-                title="Click to reconnect to Physical Live RTSP Stream"
-              >
-                <Tv className="h-3 w-3 animate-pulse" />
-                SIMULATED PREVIEW
-              </Badge>
-            ) : streamStatus === 'connecting' ? (
-              <Badge variant="secondary" className="gap-1 text-xs">
-                <RefreshCw className="h-3 w-3 animate-spin" />
-                CONNECTING...
-              </Badge>
-            ) : (
-              <Badge variant="destructive" className="gap-1 text-xs">
-                <WifiOff className="h-3 w-3" />
-                OFFLINE / UNREACHABLE
-              </Badge>
-            )}
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between text-xs text-muted-foreground mt-1 gap-2">
-          {!gatekeeperMode ? (
+        {!gatekeeperMode && (
+          <div className="flex flex-wrap items-center justify-between text-xs text-muted-foreground mt-1 gap-2">
             <p>{camera.location.toUpperCase()} LANE • IP: <span className="font-mono text-foreground">{cameraIp}</span></p>
-          ) : (
-            <p className="flex items-center gap-1.5 text-xs text-muted-foreground font-medium">
-              <Camera className="h-3.5 w-3.5 text-primary" />
-              <span>Gate Camera • {camera.location}</span>
-            </p>
-          )}
-
-          <div className="flex items-center gap-1">
-            {!gatekeeperMode ? (
-              <>
-                {feedMode === 'simulated' ? (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="h-6 px-2 text-[11px] gap-1 border-primary/40 text-primary"
-                    onClick={handleSwitchToRTSP}
-                  >
-                    <Video className="h-3 w-3" />
-                    Try RTSP
-                  </Button>
-                ) : (
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    className="h-6 px-2 text-[11px] gap-1"
-                    onClick={handleStartSimulation}
-                  >
-                    <Tv className="h-3 w-3 text-sky-400" />
-                    Demo Feed
-                  </Button>
-                )}
+            <div className="flex items-center gap-1">
+              {feedMode === 'simulated' ? (
                 <Button
-                  variant="ghost"
+                  variant="outline"
                   size="sm"
-                  className="h-6 px-2 text-xs"
-                  onClick={openCameraWeb}
-                  title="Open Camera Web GUI"
-                >
-                  <ExternalLink className="h-3 w-3 mr-1" />
-                  Web UI
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="h-6 px-2 text-xs"
-                  onClick={() => window.location.href = '/device-config'}
-                  title="Configure RTSP"
-                >
-                  <Settings className="h-3 w-3 mr-1" />
-                  Config
-                </Button>
-              </>
-            ) : (
-              <>
-                {feedMode === 'simulated' ? (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="h-7 px-2 text-xs gap-1 border-emerald-500/50 text-emerald-400 bg-emerald-950/40 hover:bg-emerald-900/50 cursor-pointer animate-pulse"
-                    onClick={handleSwitchToRTSP}
-                    title="Switch to Live RTSP Feed"
-                  >
-                    <Video className="h-3.5 w-3.5" />
-                    <span className="hidden sm:inline">Go Live</span>
-                  </Button>
-                ) : (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="h-7 px-2 text-xs gap-1 border-sky-500/40 text-sky-400 bg-sky-950/30 hover:bg-sky-900/40 cursor-pointer"
-                    onClick={handleStartSimulation}
-                    title="Switch to Demo / Simulation Feed"
-                  >
-                    <Tv className="h-3.5 w-3.5" />
-                    <span className="hidden sm:inline">Demo Feed</span>
-                  </Button>
-                )}
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="h-7 px-2 text-xs gap-1 text-muted-foreground hover:text-foreground cursor-pointer"
-                  onClick={toggleFullscreen}
-                  title="Fullscreen"
-                >
-                  <Maximize2 className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Fullscreen</span>
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="h-7 px-2 text-xs gap-1 text-muted-foreground hover:text-foreground cursor-pointer"
+                  className="h-6 px-2 text-[11px] gap-1 border-primary/40 text-primary"
                   onClick={handleSwitchToRTSP}
-                  title="Refresh Camera Feed"
                 >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Refresh</span>
+                  <Video className="h-3 w-3" />
+                  Try RTSP
                 </Button>
-              </>
-            )}
+              ) : (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="h-6 px-2 text-[11px] gap-1"
+                  onClick={handleStartSimulation}
+                >
+                  <Tv className="h-3 w-3 text-sky-400" />
+                  Demo Feed
+                </Button>
+              )}
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-6 px-2 text-xs"
+                onClick={openCameraWeb}
+                title="Open Camera Web GUI"
+              >
+                <ExternalLink className="h-3 w-3 mr-1" />
+                Web UI
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-6 px-2 text-xs"
+                onClick={() => window.location.href = '/device-config'}
+                title="Configure RTSP"
+              >
+                <Settings className="h-3 w-3 mr-1" />
+                Config
+              </Button>
+            </div>
           </div>
-        </div>
+        )}
       </CardHeader>
 
       <CardContent className="p-0 flex-1 flex flex-col justify-between bg-black">

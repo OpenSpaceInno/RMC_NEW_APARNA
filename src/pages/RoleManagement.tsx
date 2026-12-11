@@ -53,7 +53,6 @@ import { toast } from 'sonner';
 // All available system modules in sidebar navigation
 export const ALL_SYSTEM_MODULES = [
   { path: '/', label: 'Operations Dashboard', group: 'Operations', icon: LayoutDashboard },
-  { path: '/gate-monitor', label: 'Gate Monitor & Cameras', group: 'Operations', icon: LogIn },
   { path: '/weighbridge', label: 'Weighbridge Console', group: 'Operations', icon: Scale },
   { path: '/loading', label: 'Loading Console', group: 'Operations', icon: Package },
   { path: '/dispatch', label: 'Dispatch Approval', group: 'Operations', icon: CheckCircle },

@@ -4,13 +4,13 @@ import { Toaster as Sonner } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
-import { AuthProvider } from "@/contexts/AuthContext";
+import { AuthProvider, useAuth } from "@/contexts/AuthContext";
+import { CompanyProvider } from "@/contexts/CompanyContext";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { Layout } from "@/components/Layout";
 import { ErrorBoundary } from "@/components/shared/ErrorBoundary";
 
 import Dashboard from "./pages/Dashboard";
-import GateMonitor from "./pages/GateMonitor";
 import Weighbridge from "./pages/Weighbridge";
 import LoadingConsole from "./pages/LoadingConsole";
 import DispatchApproval from "./pages/DispatchApproval";
@@ -33,15 +33,23 @@ import AuditLogs from "./pages/AuditLogs";
 import UserManagement from "./pages/UserManagement";
 import RoleManagement from "./pages/RoleManagement";
 import PlantManagement from "./pages/PlantManagement";
+import CompanySettings from "./pages/CompanySettings";
 import Login from "./pages/Login";
 import NotFound from "./pages/NotFound";
 
 const queryClient = new QueryClient();
 
+function HomeRedirect() {
+  const { user, role } = useAuth();
+  const isAdminRole = String(user?.roleId || role?.id || "").toLowerCase() === "admin";
+  return <Navigate to={isAdminRole ? "/dashboard" : "/weighbridge"} replace />;
+}
+
 const App = () => (
   <QueryClientProvider client={queryClient}>
     <AuthProvider>
-      <TooltipProvider>
+      <CompanyProvider>
+        <TooltipProvider>
         <Toaster />
         <Sonner />
         <BrowserRouter>
@@ -52,18 +60,18 @@ const App = () => (
               {/* Standalone Login Page */}
               <Route path="/login" element={<Login />} />
 
-              {/* Default navigation to Gate Monitor */}
+              {/* Default navigation: Admin lands on Dashboard, other roles land on Weighbridge */}
               <Route 
                 path="/" 
-                element={<Navigate to="/gate-monitor" replace />} 
+                element={<HomeRedirect />} 
               />
               <Route 
                 path="/dashboard" 
-                element={<ProtectedRoute requiredPath="/"><Dashboard /></ProtectedRoute>} 
+                element={<ProtectedRoute requiredPath="/dashboard" requiredRole="admin"><Dashboard /></ProtectedRoute>} 
               />
               <Route 
                 path="/gate-monitor" 
-                element={<ProtectedRoute requiredPath="/gate-monitor"><GateMonitor /></ProtectedRoute>} 
+                element={<HomeRedirect />} 
               />
               <Route 
                 path="/weighbridge" 
@@ -162,7 +170,15 @@ const App = () => (
                 element={<ProtectedRoute requiredPath="/device-config"><DeviceConfig /></ProtectedRoute>} 
               />
               <Route 
-                path="/database-setup" 
+                path="/settings" 
+                element={<ProtectedRoute requiredPath="/settings"><CompanySettings /></ProtectedRoute>} 
+              />
+              <Route 
+                path="/company-settings" 
+                element={<ProtectedRoute requiredPath="/settings"><CompanySettings /></ProtectedRoute>} 
+              />
+              <Route 
+                path="/database-setup"  
                 element={<ProtectedRoute requiredPath="/database-setup"><DatabaseSetup /></ProtectedRoute>} 
               />
 
@@ -174,6 +190,7 @@ const App = () => (
       </ErrorBoundary>
     </BrowserRouter>
       </TooltipProvider>
+      </CompanyProvider>
     </AuthProvider>
   </QueryClientProvider>
 );

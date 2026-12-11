@@ -11,6 +11,18 @@ const __dirname = path.dirname(__filename);
 const distPath = path.join(__dirname, '../dist');
 import { pool, testConnection, initializeDatabase } from './db.js';
 import { getRequestUser, isSuperAdminUser } from './auth-security.js';
+import {
+  apiAuthMiddleware,
+  requirePermission,
+  encryptSecret,
+  maskSecret,
+  isMaskedPlaceholder,
+  sanitizeRtspUrl,
+  toSubStreamPath,
+  buildCameraRtspCandidates,
+} from './security.js';
+import devicesRouter from './routes/devices.js';
+import companySettingsRouter from './routes/companySettings.js';
 import anprProcessor from './anpr-processor.js';
 import multer from 'multer';
 import net from 'net';
@@ -34,6 +46,7 @@ import authRouter from './routes/auth.js';
 import usersRouter from './routes/users.js';
 import rolesRouter from './routes/roles.js';
 import plantsRouter from './routes/plants.js';
+import dashboardRouter from './routes/dashboard.js';
 import sapRouter from './routes/sap.js';
 import ftpRouter from './routes/ftp.js';
 import syncRouter from './routes/sync.js';
@@ -64,14 +77,52 @@ app.use(cors());
 app.use(express.json({ limit: '50mb' })); // Increase limit for image uploads
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
-// MediaMTX HLS Reverse Proxy with dual fallback (Local MediaMTX -> Cloud MediaMTX 213.210.37.249)
-app.use('/hls', (req, res) => {
+// Serve local FFmpeg HLS streams first, with fallback to Local MediaMTX -> Cloud MediaMTX
+app.use('/hls', async (req, res) => {
   const cloudHost = '213.210.37.249';
   const localHost = process.env.MEDIAMTX_HOST || '127.0.0.1';
   const mediamtxPort = process.env.MEDIAMTX_PORT || 8888;
-  const targetPath = req.url; // e.g. /live_cam1/index.m3u8
+  const targetPath = req.url; // e.g. /cam4383/index.m3u8
+  const cleanRelPath = req.path.replace(/^\/+/, '').replace(/\.\./g, '');
   const clientOrigin = req.headers.origin;
 
+  if (clientOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', clientOrigin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+  } else {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  }
+  res.setHeader('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Range, Authorization');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
+
+  // 1. Check local self-contained FFmpeg HLS output directory
+  if (cleanRelPath) {
+    const localFilePath = path.resolve(cameraStreamService.hlsRootDir, cleanRelPath);
+    if (localFilePath.startsWith(cameraStreamService.hlsRootDir)) {
+      if (!fs.existsSync(localFilePath) && cleanRelPath.endsWith('/index.m3u8')) {
+        const streamName = cleanRelPath.split('/')[0];
+        if (streamName) {
+          await cameraStreamService.ensureStreamByName(streamName).catch(() => false);
+        }
+      }
+
+      if (fs.existsSync(localFilePath) && fs.statSync(localFilePath).isFile()) {
+        if (localFilePath.endsWith('.m3u8')) {
+          res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+        } else if (localFilePath.endsWith('.ts')) {
+          res.setHeader('Content-Type', 'video/mp2t');
+        }
+        return fs.createReadStream(localFilePath).pipe(res);
+      }
+    }
+  }
+
+  // 2. Fallback proxy to local MediaMTX or cloud MediaMTX
   const pipeProxy = (host, isFallback = false) => {
     const proxyReq = http.request(
       {
@@ -85,7 +136,6 @@ app.use('/hls', (req, res) => {
         }
       },
       (proxyRes) => {
-        // If local MediaMTX returns 404 or 502 and we haven't tried cloud yet, fallback to cloud MediaMTX
         if ((proxyRes.statusCode === 404 || proxyRes.statusCode === 502) && !isFallback && host !== cloudHost) {
           return pipeProxy(cloudHost, true);
         }
@@ -95,12 +145,11 @@ app.use('/hls', (req, res) => {
           responseHeaders.location = `/hls${responseHeaders.location.startsWith('/') ? '' : '/'}${responseHeaders.location}`;
         }
 
-        // Rewrite Set-Cookie Path so browsers send cookies on /hls requests
         if (responseHeaders['set-cookie']) {
-          const cookies = Array.isArray(responseHeaders['set-cookie']) 
-            ? responseHeaders['set-cookie'] 
+          const cookies = Array.isArray(responseHeaders['set-cookie'])
+            ? responseHeaders['set-cookie']
             : [responseHeaders['set-cookie']];
-          responseHeaders['set-cookie'] = cookies.map(c => 
+          responseHeaders['set-cookie'] = cookies.map(c =>
             c.replace(/Path=[^;]+/i, 'Path=/')
           );
         }
@@ -129,7 +178,7 @@ app.use('/hls', (req, res) => {
           error: 'HLS stream proxy unavailable',
           detail: err.message,
           stream: targetPath,
-          recommendation: 'Check if MediaMTX is active or switch to Simulated CCTV / WebCam mode'
+          recommendation: 'Ensure camera IP is reachable on the local LAN or check FFmpeg stream status'
         });
       }
     });
@@ -140,11 +189,17 @@ app.use('/hls', (req, res) => {
   pipeProxy(localHost);
 });
 
+// Global API Authentication & RBAC Middleware
+app.use(apiAuthMiddleware);
+
 // Mount Modular API Routers
 app.use('/api/auth', authRouter);
 app.use('/api/users', usersRouter);
 app.use('/api/roles', rolesRouter);
+app.use('/api/company-settings', companySettingsRouter);
+app.use('/api', devicesRouter);
 app.use('/api/plants', plantsRouter);
+app.use('/api/dashboard', dashboardRouter);
 app.use('/api/vehicles', vehiclesRouter);
 app.use('/api/drivers', driversRouter);
 app.use('/api/weighbridge', weighbridgeRouter);
@@ -203,28 +258,46 @@ app.get('/api/db-status', async (req, res) => {
 
 // ==================== CAMERA DEVICES ====================
 
-// Get all camera devices (strictly scoped by plant_id; plant users locked to own plant)
+function sanitizeCameraRow(row) {
+  if (!row) return row;
+  return {
+    ...row,
+    rtsp_url: row.rtsp_url ? sanitizeRtspUrl(row.rtsp_url) : undefined,
+    rtsp_direct_url: row.rtsp_direct_url ? sanitizeRtspUrl(row.rtsp_direct_url) : undefined,
+    rtsp_password: row.rtsp_password ? maskSecret(row.rtsp_password) : '',
+  };
+}
+
+// Get all camera devices (joined with RTSP & Network config, sanitized)
 app.get('/api/cameras', async (req, res) => {
   try {
     const caller = await getRequestUser(req);
     let plantId = req.query.plant_id;
 
-    // Non-superadmin users are strictly isolated to their assigned plant
-    if (caller && !isSuperAdminUser(caller)) {
+    if (caller && !isSuperAdminUser(caller) && !req.rbac?.isSuperAdmin) {
       plantId = caller.plant_id || 'PL01';
     }
 
+    const baseSelect = `
+      SELECT c.*,
+             r.enabled AS rtsp_enabled, r.url AS rtsp_url, r.direct_url AS rtsp_direct_url,
+             r.use_direct_url AS rtsp_use_direct_url, r.port AS rtsp_port,
+             r.username AS rtsp_username, r.password AS rtsp_password,
+             r.stream_path AS rtsp_stream_path, r.transport AS rtsp_transport,
+             r.hls_proxy_url AS hls_proxy_url,
+             n.subnet_mask, n.gateway, n.primary_dns, n.secondary_dns, n.dhcp_enabled
+      FROM camera_devices c
+      LEFT JOIN device_rtsp_config r ON c.device_id = r.device_id
+      LEFT JOIN device_network_config n ON c.device_id = n.device_id
+    `;
+
     if (plantId && plantId !== 'all') {
-      const [rows] = await pool.query(
-        'SELECT * FROM camera_devices WHERE plant_id = ? ORDER BY created_at',
-        [plantId]
-      );
-      return res.json(rows);
+      const [rows] = await pool.query(`${baseSelect} WHERE c.plant_id = ? ORDER BY c.created_at`, [plantId]);
+      return res.json(rows.map(sanitizeCameraRow));
     }
 
-    // Only when plantId is 'all' or omitted by superadmin, return all devices
-    const [rows] = await pool.query('SELECT * FROM camera_devices ORDER BY created_at');
-    res.json(rows);
+    const [rows] = await pool.query(`${baseSelect} ORDER BY c.created_at`);
+    res.json(rows.map(sanitizeCameraRow));
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -264,24 +337,85 @@ app.post('/api/cameras/test-probe', async (req, res) => {
   }
 });
 
-// Get single camera device
+// Get single camera device (supports UUID id or slug device_id)
 app.get('/api/cameras/:deviceId', async (req, res) => {
   try {
     const caller = await getRequestUser(req);
-    const [rows] = await pool.query('SELECT * FROM camera_devices WHERE device_id = ?', [req.params.deviceId]);
+    const [rows] = await pool.query(
+      `SELECT c.*,
+              r.enabled AS rtsp_enabled, r.url AS rtsp_url, r.direct_url AS rtsp_direct_url,
+              r.use_direct_url AS rtsp_use_direct_url, r.port AS rtsp_port,
+              r.username AS rtsp_username, r.password AS rtsp_password,
+              r.stream_path AS rtsp_stream_path, r.transport AS rtsp_transport,
+              r.hls_proxy_url AS hls_proxy_url,
+              n.subnet_mask, n.gateway, n.primary_dns, n.secondary_dns, n.dhcp_enabled
+       FROM camera_devices c
+       LEFT JOIN device_rtsp_config r ON c.device_id = r.device_id
+       LEFT JOIN device_network_config n ON c.device_id = n.device_id
+       WHERE c.device_id = ? OR c.id = ?
+       LIMIT 1`,
+      [req.params.deviceId, req.params.deviceId]
+    );
     if (rows.length === 0) {
       return res.status(404).json({ error: 'Camera not found' });
     }
-    if (caller && !isSuperAdminUser(caller)) {
+    if (caller && !isSuperAdminUser(caller) && !req.rbac?.isSuperAdmin) {
       const camPlant = rows[0].plant_id || 'PL01';
       if (camPlant !== (caller.plant_id || 'PL01')) {
         return res.status(403).json({ error: 'Camera does not belong to your assigned plant' });
       }
     }
-    res.json(rows[0]);
+    res.json(sanitizeCameraRow(rows[0]));
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
+});
+
+// Live Snapshot via FFmpeg (?probe=1, ?fresh=1, ?live=1&fps=3&stream=sub)
+app.get('/api/cameras/:deviceId/snapshot', async (req, res) => {
+  try {
+    const [camRows] = await pool.query(
+      'SELECT * FROM camera_devices WHERE device_id = ? OR id = ? LIMIT 1',
+      [req.params.deviceId, req.params.deviceId]
+    );
+    if (camRows.length === 0) return res.status(404).json({ error: 'Camera not found' });
+    const cam = camRows[0];
+    const [rtspRows] = await pool.query('SELECT * FROM device_rtsp_config WHERE device_id = ? LIMIT 1', [cam.device_id]);
+    const candidates = buildCameraRtspCandidates(cam, rtspRows[0] || {});
+    const snap = await cameraStreamService.captureSnapshot(candidates);
+    if (!snap.success) {
+      return res.status(502).json({ error: snap.error });
+    }
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.send(snap.buffer);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Live MJPEG Stream via shared FFmpeg hub (?fps=3&stream=sub)
+app.get('/api/cameras/:deviceId/stream.mjpeg', async (req, res) => {
+  try {
+    const [camRows] = await pool.query(
+      'SELECT * FROM camera_devices WHERE device_id = ? OR id = ? LIMIT 1',
+      [req.params.deviceId, req.params.deviceId]
+    );
+    if (camRows.length === 0) return res.status(404).json({ error: 'Camera not found' });
+    const cam = camRows[0];
+    const [rtspRows] = await pool.query('SELECT * FROM device_rtsp_config WHERE device_id = ? LIMIT 1', [cam.device_id]);
+    const candidates = buildCameraRtspCandidates(cam, rtspRows[0] || {});
+    const fps = Number(req.query.fps) || 3;
+    await cameraStreamService.attachMjpegClient(cam.device_id, candidates, fps, res);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Disconnect all active MJPEG streams
+app.post('/api/system/disconnect-streams', (_req, res) => {
+  cameraStreamService.disconnectAllMjpegClients();
+  res.json({ success: true });
 });
 
 // Camera network reachability diagnostic endpoint
@@ -322,7 +456,7 @@ app.get('/api/cameras/diagnostic/:ip', async (req, res) => {
 });
 
 // Create camera device
-app.post('/api/cameras', async (req, res) => {
+app.post('/api/cameras', requirePermission('device:tab_cameras', 'config:manage'), async (req, res) => {
   try {
     const { device_id, name, model, location, plant_id, ip_address, mac_address, status, firmware, show_on_dashboard = true } = req.body;
     const normalizedPlantId = (plant_id && plant_id !== 'all') ? plant_id : 'PL01';
@@ -337,6 +471,13 @@ app.post('/api/cameras', async (req, res) => {
       cameraName: name,
       deviceId: device_id
     }).catch((err) => console.warn('FTP camera folder sync warning:', err.message));
+    const defaultStreamName = String(device_id || 'cam').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+    await pool.query(
+      `INSERT IGNORE INTO device_rtsp_config (device_id, enabled, port, username, password, stream_path, transport, hls_proxy_url)
+       VALUES (?, 1, 554, 'admin', '', '/ch1/sub/av_stream', 'tcp', ?)`,
+      [device_id, `/hls/${defaultStreamName}/index.m3u8`]
+    ).catch(() => {});
+    cameraStreamService.syncCameraStream(device_id, true).catch(() => {});
     res.status(201).json({ success: true, device_id, plant_id: normalizedPlantId, show_on_dashboard: Boolean(show_on_dashboard) });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -344,7 +485,7 @@ app.post('/api/cameras', async (req, res) => {
 });
 
 // Update camera device
-app.put('/api/cameras/:deviceId', async (req, res) => {
+app.put('/api/cameras/:deviceId', requirePermission('device:tab_cameras', 'config:manage'), async (req, res) => {
   try {
     const { name, model, location, plant_id, ip_address, mac_address, status, firmware, show_on_dashboard } = req.body;
     const updates = ['name = ?', 'model = ?', 'location = ?', 'ip_address = ?', 'mac_address = ?', 'status = ?', 'firmware = ?', 'last_seen = NOW()'];
@@ -360,12 +501,12 @@ app.put('/api/cameras/:deviceId', async (req, res) => {
       params.push(show_on_dashboard ? 1 : 0);
     }
 
-    params.push(req.params.deviceId);
+    params.push(req.params.deviceId, req.params.deviceId);
 
     await pool.query(
       `UPDATE camera_devices 
        SET ${updates.join(', ')}
-       WHERE device_id = ?`,
+       WHERE device_id = ? OR id = ?`,
       params
     );
     ftpService.ensureCameraFolder({
@@ -374,6 +515,7 @@ app.put('/api/cameras/:deviceId', async (req, res) => {
       cameraName: name,
       deviceId: req.params.deviceId
     }).catch((err) => console.warn('FTP camera folder update warning:', err.message));
+    cameraStreamService.syncCameraStream(req.params.deviceId, true).catch(() => {});
     res.json({ success: true });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -401,9 +543,10 @@ app.put('/api/cameras/:deviceId/dashboard', async (req, res) => {
 });
 
 // Delete camera device
-app.delete('/api/cameras/:deviceId', async (req, res) => {
+app.delete('/api/cameras/:deviceId', requirePermission('device:tab_cameras', 'config:manage'), async (req, res) => {
   try {
-    await pool.query('DELETE FROM camera_devices WHERE device_id = ?', [req.params.deviceId]);
+    cameraStreamService.stopCameraStream(req.params.deviceId);
+    await pool.query('DELETE FROM camera_devices WHERE device_id = ? OR id = ?', [req.params.deviceId, req.params.deviceId]);
     res.json({ success: true });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -412,98 +555,128 @@ app.delete('/api/cameras/:deviceId', async (req, res) => {
 
 // ==================== RTSP CONFIGURATION ====================
 
-// Get RTSP config for a device
+// Get RTSP config for a device (masked password & sanitized URLs)
 app.get('/api/rtsp-config/:deviceId', async (req, res) => {
   try {
     const [rows] = await pool.query('SELECT * FROM device_rtsp_config WHERE device_id = ?', [req.params.deviceId]);
     if (rows.length === 0) {
       return res.status(404).json({ error: 'RTSP config not found' });
     }
-    res.json(rows[0]);
+    const row = rows[0];
+    res.json({
+      ...row,
+      password: maskSecret(row.password),
+      url: row.url ? sanitizeRtspUrl(row.url) : '',
+      direct_url: row.direct_url ? sanitizeRtspUrl(row.direct_url) : '',
+    });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-// Create or update RTSP config
 // Create or update RTSP config and dynamically sync with MediaMTX
-app.post('/api/rtsp-config', async (req, res) => {
+app.post('/api/rtsp-config', requirePermission('device:tab_cameras', 'config:manage'), async (req, res) => {
   try {
     const {
       device_id, enabled, url, direct_url, use_direct_url, port, username, password,
       stream_path, transport, reconnect_interval, buffer_size, low_latency_mode, hls_proxy_url
     } = req.body;
-    
-    // Map device_id to MediaMTX path name
-    const streamName = device_id === 'cam_gate_1' ? 'cam1' 
-      : device_id === 'cam_gate_2' ? 'cam2' 
-      : device_id === 'cam_gate_3' ? 'cam3' 
+
+    const [existingRows] = await pool.query('SELECT * FROM device_rtsp_config WHERE device_id = ?', [device_id]);
+    const existing = existingRows[0];
+
+    // Preserve existing encrypted password if incoming is empty or masked placeholder
+    const encryptedPassword = isMaskedPlaceholder(password)
+      ? (existing?.password || '')
+      : encryptSecret(password);
+
+    const subStreamPath = toSubStreamPath(stream_path || existing?.stream_path || '/ch1/sub/av_stream');
+
+    // Map device_id to canonical stream name
+    const streamName = device_id === 'cam_gate_1' ? 'live_cam1'
+      : device_id === 'cam_gate_2' ? 'live_cam2'
+      : device_id === 'cam_gate_3' ? 'live_cam2'
       : (device_id || 'cam').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
 
-    // Determine target RTSP URL
-    let effectiveRtsp = direct_url || url || '';
-    if (!use_direct_url && username && password) {
-      const cleanPass = password.includes('%') ? password : encodeURIComponent(password);
-      // Fetch device IP if available
-      const [devRows] = await pool.query('SELECT ip_address FROM camera_devices WHERE device_id = ?', [device_id]);
-      const host = (devRows.length > 0 && devRows[0].ip_address) ? devRows[0].ip_address : '192.168.0.101';
-      effectiveRtsp = `rtsp://${username}:${cleanPass}@${host}:${port || 554}${stream_path || '/ch1/main/av_stream'}`;
-    }
-
-    const cleanRtspUrl = cameraStreamService.sanitizeRtspUrl(effectiveRtsp);
-
-    // Extract host to check if it's a private LAN IP
-    let host = '192.168.0.101';
-    try {
-      const clean = cleanRtspUrl.replace(/^rtsp:\/\//i, '');
-      const atIdx = clean.lastIndexOf('@');
-      const hostPart = atIdx !== -1 ? clean.substring(atIdx + 1) : clean;
-      const slashIdx = hostPart.indexOf('/');
-      const hostPort = slashIdx !== -1 ? hostPart.substring(0, slashIdx) : hostPart;
-      const colonIdx = hostPort.lastIndexOf(':');
-      host = colonIdx !== -1 ? hostPort.substring(0, colonIdx) : hostPort;
-    } catch {}
-
-    const isPrivate = cameraStreamService.isPrivateIp(host);
-    // For private LAN cameras, MediaMTX must be in publisher mode so plant PC can push to rtsp://<server>:8554/<stream>
-    const mediaMtxSource = isPrivate ? 'publisher' : cleanRtspUrl;
+    const sanitizedDirectUrl = direct_url ? sanitizeRtspUrl(direct_url) : (existing?.direct_url ? sanitizeRtspUrl(existing.direct_url) : '');
+    const sanitizedUrl = url ? sanitizeRtspUrl(url) : (existing?.url ? sanitizeRtspUrl(existing.url) : '');
 
     // Sync path dynamically to MediaMTX API
     let mediaMtxResult = null;
     if (enabled) {
+      const [devRows] = await pool.query('SELECT ip_address FROM camera_devices WHERE device_id = ?', [device_id]);
+      const host = devRows[0]?.ip_address || '192.168.0.101';
+      const mediaMtxSource = cameraStreamService.isPrivateIp(host) ? 'publisher' : sanitizedDirectUrl;
       mediaMtxResult = await cameraStreamService.updateMediaMtxPath(streamName, mediaMtxSource);
     }
 
-    // Check if config exists in MySQL
-    const [existing] = await pool.query('SELECT device_id FROM device_rtsp_config WHERE device_id = ?', [device_id]);
-    
-    if (existing.length > 0) {
-      // Update existing
+    if (existing) {
       await pool.query(
-        `UPDATE device_rtsp_config 
+        `UPDATE device_rtsp_config
          SET enabled = ?, url = ?, direct_url = ?, use_direct_url = ?, port = ?, username = ?, password = ?,
              stream_path = ?, transport = ?, reconnect_interval = ?, buffer_size = ?, low_latency_mode = ?, hls_proxy_url = ?
          WHERE device_id = ?`,
-        [enabled, url, cleanRtspUrl, use_direct_url, port, username, password, stream_path, transport, 
-         reconnect_interval, buffer_size, low_latency_mode, hls_proxy_url || `/hls/${streamName}/index.m3u8`, device_id]
+        [
+          enabled ?? existing.enabled,
+          sanitizedUrl,
+          sanitizedDirectUrl,
+          use_direct_url ?? existing.use_direct_url,
+          port ?? existing.port ?? 554,
+          username ?? existing.username,
+          encryptedPassword,
+          subStreamPath,
+          transport ?? existing.transport ?? 'tcp',
+          reconnect_interval ?? existing.reconnect_interval ?? 5,
+          buffer_size ?? existing.buffer_size ?? 1024,
+          low_latency_mode ?? existing.low_latency_mode ?? true,
+          hls_proxy_url || `/hls/${streamName}/index.m3u8`,
+          device_id,
+        ]
       );
     } else {
-      // Insert new
       await pool.query(
-        `INSERT INTO device_rtsp_config 
-         (device_id, enabled, url, direct_url, use_direct_url, port, username, password, stream_path, 
+        `INSERT INTO device_rtsp_config
+         (device_id, enabled, url, direct_url, use_direct_url, port, username, password, stream_path,
           transport, reconnect_interval, buffer_size, low_latency_mode, hls_proxy_url)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [device_id, enabled, url, cleanRtspUrl, use_direct_url, port, username, password, stream_path, 
-         transport, reconnect_interval, buffer_size, low_latency_mode, hls_proxy_url || `/hls/${streamName}/index.m3u8`]
+        [
+          device_id,
+          enabled ?? true,
+          sanitizedUrl,
+          sanitizedDirectUrl,
+          use_direct_url ?? true,
+          port ?? 554,
+          username ?? '',
+          encryptedPassword,
+          subStreamPath,
+          transport ?? 'tcp',
+          reconnect_interval ?? 5,
+          buffer_size ?? 1024,
+          low_latency_mode ?? true,
+          hls_proxy_url || `/hls/${streamName}/index.m3u8`,
+        ]
       );
     }
-    
-    res.json({ 
-      success: true, 
-      streamName, 
-      cleanRtspUrl,
-      mediaMtxSynced: mediaMtxResult ? mediaMtxResult.success : false 
+
+    let localStreamResult = null;
+    if (enabled === false || enabled === 0) {
+      cameraStreamService.stopCameraStream(device_id);
+    } else {
+      localStreamResult = await cameraStreamService.syncCameraStream(device_id, true).catch((err) => ({
+        started: false,
+        reason: err.message,
+      }));
+    }
+
+    res.json({
+      success: true,
+      streamName,
+      hlsProxyUrl: hls_proxy_url || `/hls/${streamName}/index.m3u8`,
+      cleanRtspUrl: sanitizedDirectUrl || sanitizedUrl,
+      mediaMtxSynced: mediaMtxResult ? mediaMtxResult.success : false,
+      localStreamStarted: Boolean(localStreamResult?.started),
+      playlistReady: Boolean(localStreamResult?.playlistReady),
+      streamReason: localStreamResult?.reason || null,
     });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -936,7 +1109,7 @@ async function startServer() {
     await runSapMigration().catch(err => console.error('SAP migration warning:', err.message));
     await runOutboundSapMigration().catch(err => console.error('Outbound SAP migration warning:', err.message));
     await runProductionSapMigration().catch(err => console.error('Production SAP migration warning:', err.message));
-    // Ensure FTP folders (<Plant Name>/Entry Gate & Exit Gate & camera subfolders) exist for all plants and route any pending camera root files
+    // Ensure FTP folders (<Plant Name>/Entry Gate & Exit Gate) exist for all plants and continuously route incoming root camera files
     ftpService.syncAllPlantFolders()
       .then(async () => {
         let round = 0;
@@ -946,7 +1119,10 @@ async function startServer() {
           round++;
         } while (result.remaining > 0 && round < 10);
       })
-      .catch(err => console.warn('FTP plant folders sync notice:', err.message));
+      .catch(err => console.warn('FTP plant folders sync notice:', err.message))
+      .finally(() => {
+        ftpService.startAutoRouter(3000);
+      });
   }
   
   const httpServer = http.createServer(app);

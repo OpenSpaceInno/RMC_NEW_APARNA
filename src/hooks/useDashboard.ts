@@ -1,7 +1,6 @@
-import { useState, useEffect } from 'react';
-import { useDispatchApproval } from './useDispatchApproval';
-import { useTripTracking } from './useTripTracking';
-import { useLoadingBays } from './useLoadingBays';
+import { useState, useEffect, useCallback } from 'react';
+import { api } from '@/lib/api';
+import { useAuth } from '@/contexts/AuthContext';
 
 export interface DashboardStats {
   activeVehicles: number;
@@ -31,87 +30,211 @@ export interface BayUtilizationData {
   status: string;
 }
 
+export interface AdminDashboardSummary {
+  totalPlants: number;
+  scopePlantId: string;
+  dateRange: string;
+  vehiclesCurrentlyIn: number;
+  vehiclesCurrentlyOut?: number;
+  totalIn: number;
+  vehiclesOut: number;
+  completedTrips: number;
+  uniqueVehicles: number;
+  totalPhotos: number;
+}
+
+export interface PlantMovementStat {
+  plantId: string;
+  plantCode: string;
+  plantName: string;
+  plantStatus: string;
+  location: string;
+  vehiclesCurrentlyIn: number;
+  vehiclesCurrentlyOut?: number;
+  totalIn: number;
+  vehiclesOut: number;
+  completedTrips: number;
+  uniqueVehicles: number;
+  totalPhotos: number;
+  lastActivityAt: string | null;
+}
+
+export interface VehiclePlantTripStat {
+  plantId: string;
+  plantName: string;
+  vehicleRegNo: string;
+  inCount: number;
+  outCount: number;
+  completedTrips: number;
+  currentlyInCount: number;
+  currentlyOutCount?: number;
+  currentStatus: 'in' | 'out' | 'completed';
+  lastEntryTime: string | null;
+  lastExitTime: string | null;
+  lastActivityTime: string | null;
+  photoCount: number;
+}
+
+export interface VehicleTotalTripStat {
+  vehicleRegNo: string;
+  plantsVisited: string[];
+  plantCount: number;
+  inCount: number;
+  outCount: number;
+  completedTrips: number;
+  currentlyInCount: number;
+  currentlyOutCount?: number;
+  currentStatus: 'in' | 'out' | 'completed';
+  lastEntryTime: string | null;
+  lastExitTime: string | null;
+  lastActivityTime: string | null;
+  photoCount: number;
+}
+
+export interface GateMovementPhoto {
+  cameraId?: string;
+  cameraName?: string;
+  plantId?: string;
+  gateType?: string;
+  angle?: string;
+  filename?: string;
+  remotePath?: string;
+  ftpUrl?: string;
+  httpProxyUrl?: string;
+}
+
+export interface RecentGateMovement {
+  id: string;
+  plantId: string;
+  plantName: string;
+  vehicleRegNo: string;
+  status: 'in' | 'out' | 'completed';
+  tripPattern?: string | null;
+  entryTime: string | null;
+  exitTime: string | null;
+  entryWeightKg: number | null;
+  exitWeightKg: number | null;
+  entryPhotos: GateMovementPhoto[];
+  exitPhotos: GateMovementPhoto[];
+  operatorId: string;
+  operatorName: string;
+}
+
+export interface DashboardAllowedComponents {
+  kpiSummary: boolean;
+  plantChart: boolean;
+  plantTable: boolean;
+  vehicleTrips: boolean;
+  recentCaptures: boolean;
+}
+
+export type DashboardDateRange = 'today' | '7d' | '30d' | 'all';
+
 export const useDashboard = () => {
-  const { pendingDispatches } = useDispatchApproval();
-  const { activeTrips } = useTripTracking();
-  const { bays } = useLoadingBays();
-  
-  const [stats, setStats] = useState<DashboardStats>({
-    activeVehicles: 0,
-    todayDispatches: 0,
+  const { user, activePlant, hasAllPlantsAccess, isSuperAdmin, hasPermission, reloadSession } = useAuth();
+  const [dateRange, setDateRange] = useState<DashboardDateRange>('all');
+  const [loading, setLoading] = useState<boolean>(true);
+  const [error, setError] = useState<string | null>(null);
+  const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
+
+  const effectivePlantId = hasAllPlantsAccess
+    ? activePlant?.id || 'all'
+    : user?.plantId && user.plantId !== 'all'
+    ? user.plantId
+    : activePlant?.id || 'PL01';
+
+  const [summary, setSummary] = useState<AdminDashboardSummary>({
+    totalPlants: 0,
+    scopePlantId: effectivePlantId,
+    dateRange: 'all',
+    vehiclesCurrentlyIn: 0,
+    vehiclesCurrentlyOut: 0,
+    totalIn: 0,
+    vehiclesOut: 0,
+    completedTrips: 0,
+    uniqueVehicles: 0,
+    totalPhotos: 0,
+  });
+
+  const [plantWise, setPlantWise] = useState<PlantMovementStat[]>([]);
+  const [vehicleTripsByPlant, setVehicleTripsByPlant] = useState<VehiclePlantTripStat[]>([]);
+  const [vehicleTripsTotal, setVehicleTripsTotal] = useState<VehicleTotalTripStat[]>([]);
+  const [recentMovements, setRecentMovements] = useState<RecentGateMovement[]>([]);
+  const [allowedComponents, setAllowedComponents] = useState<DashboardAllowedComponents>({
+    kpiSummary: isSuperAdmin || hasPermission('dashboard:kpi_summary'),
+    plantChart: isSuperAdmin || hasPermission('dashboard:plant_chart'),
+    plantTable: isSuperAdmin || hasPermission('dashboard:plant_table'),
+    vehicleTrips: isSuperAdmin || hasPermission('dashboard:vehicle_trips'),
+    recentCaptures: isSuperAdmin || hasPermission('dashboard:recent_captures'),
+  });
+
+  const fetchDashboardData = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [res] = await Promise.all([
+        api.getAdminDashboardSummary({
+          plantId: effectivePlantId,
+          dateRange,
+        }),
+        reloadSession().catch(() => {}),
+      ]);
+      if (res && res.success) {
+        if (res.allowedComponents) {
+          setAllowedComponents(res.allowedComponents);
+        }
+        setSummary(res.summary);
+        setPlantWise(Array.isArray(res.plantWise) ? res.plantWise : []);
+        setVehicleTripsByPlant(Array.isArray(res.vehicleTripsByPlant) ? res.vehicleTripsByPlant : []);
+        setVehicleTripsTotal(Array.isArray(res.vehicleTripsTotal) ? res.vehicleTripsTotal : []);
+        setRecentMovements(Array.isArray(res.recentMovements) ? res.recentMovements : []);
+        setLastUpdated(new Date());
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Failed to load dashboard summary');
+    } finally {
+      setLoading(false);
+    }
+  }, [effectivePlantId, dateRange, reloadSession]);
+
+  useEffect(() => {
+    fetchDashboardData();
+    const timer = setInterval(fetchDashboardData, 15000);
+    return () => clearInterval(timer);
+  }, [fetchDashboardData]);
+
+  // Legacy compatibility shape (if referenced elsewhere)
+  const stats: DashboardStats = {
+    activeVehicles: summary.vehiclesCurrentlyIn,
+    todayDispatches: summary.vehiclesOut,
     pendingApprovals: 0,
     activeAlerts: 0,
-    activeTrips: 0,
-    completedTrips: 0,
+    activeTrips: summary.vehiclesCurrentlyIn,
+    completedTrips: summary.completedTrips,
     delayedTrips: 0,
     baysAvailable: 0,
     baysLoading: 0,
     baysUnderMaintenance: 0,
     totalBays: 0,
     bayUtilization: 0,
-  });
-
-  const [operationalData, setOperationalData] = useState<OperationalData[]>([]);
-  const [bayUtilizationData, setBayUtilizationData] = useState<BayUtilizationData[]>([]);
-
-  useEffect(() => {
-    // Calculate real-time statistics
-    const pendingCount = pendingDispatches.filter(d => d.status === 'pending').length;
-    const approvedToday = pendingDispatches.filter(d => d.status === 'approved').length;
-    const activeTripsCount = activeTrips.filter(t => t.status === 'active').length;
-    const completedTripsCount = activeTrips.filter(t => t.status === 'completed').length;
-    const delayedTripsCount = activeTrips.filter(t => t.status === 'delayed').length;
-    
-    const availableBays = bays.filter(b => b.status === 'available').length;
-    const loadingBays = bays.filter(b => b.status === 'loading').length;
-    const maintenanceBays = bays.filter(b => b.status === 'maintenance').length;
-    const totalBays = bays.length;
-    const utilization = totalBays > 0 ? ((loadingBays / totalBays) * 100) : 0;
-
-    setStats({
-      activeVehicles: activeTripsCount + loadingBays,
-      todayDispatches: approvedToday + activeTripsCount + completedTripsCount,
-      pendingApprovals: pendingCount,
-      activeAlerts: delayedTripsCount + (pendingCount > 5 ? 1 : 0),
-      activeTrips: activeTripsCount,
-      completedTrips: completedTripsCount,
-      delayedTrips: delayedTripsCount,
-      baysAvailable: availableBays,
-      baysLoading: loadingBays,
-      baysUnderMaintenance: maintenanceBays,
-      totalBays,
-      bayUtilization: Math.round(utilization),
-    });
-
-    // Generate hourly operational data for the last 8 hours
-    const now = new Date();
-    const hourlyData: OperationalData[] = [];
-    for (let i = 7; i >= 0; i--) {
-      const hour = new Date(now.getTime() - i * 60 * 60 * 1000);
-      const hourStr = hour.getHours().toString().padStart(2, '0') + ':00';
-      hourlyData.push({
-        hour: hourStr,
-        dispatches: Math.floor(Math.random() * 10) + 3,
-        loads: Math.floor(Math.random() * 8) + 2,
-        exits: Math.floor(Math.random() * 9) + 2,
-      });
-    }
-    setOperationalData(hourlyData);
-
-    // Generate bay utilization data
-    const bayData: BayUtilizationData[] = bays.map(bay => ({
-      name: bay.name,
-      utilization: bay.status === 'loading' ? Math.floor(Math.random() * 30) + 70 :
-                   bay.status === 'quality_check' ? Math.floor(Math.random() * 20) + 40 :
-                   bay.status === 'available' ? Math.floor(Math.random() * 10) : 0,
-      status: bay.status,
-    }));
-    setBayUtilizationData(bayData);
-  }, [pendingDispatches, activeTrips, bays]);
+  };
 
   return {
+    summary,
+    plantWise,
+    vehicleTripsByPlant,
+    vehicleTripsTotal,
+    recentMovements,
+    allowedComponents,
+    dateRange,
+    setDateRange,
+    effectivePlantId,
+    loading,
+    error,
+    lastUpdated,
+    refresh: fetchDashboardData,
     stats,
-    operationalData,
-    bayUtilizationData,
+    operationalData: [] as OperationalData[],
+    bayUtilizationData: [] as BayUtilizationData[],
   };
 };

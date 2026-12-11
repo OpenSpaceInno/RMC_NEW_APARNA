@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '@/lib/api';
 import { useAuth } from '@/contexts/AuthContext';
-import { Plant, DEFAULT_PLANTS } from '@/types/plant';
+import { Plant } from '@/types/plant';
 import { 
   Factory, 
   Plus, 
@@ -55,7 +55,7 @@ import { toast } from 'sonner';
 
 export default function PlantManagement() {
   const { activePlant, switchPlant, refreshPlants } = useAuth();
-  const [plants, setPlants] = useState<Plant[]>(DEFAULT_PLANTS);
+  const [plants, setPlants] = useState<Plant[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
@@ -83,7 +83,7 @@ export default function PlantManagement() {
     setLoading(true);
     try {
       const data = await api.getPlants();
-      if (Array.isArray(data) && data.length > 0) {
+      if (Array.isArray(data)) {
         setPlants(data);
       }
     } catch (err: any) {
@@ -173,8 +173,13 @@ export default function PlantManagement() {
     }
   };
 
+  // Scope plants when a specific plant is selected in the top dropdown
+  const scopedPlants = activePlant?.id && activePlant.id !== 'all'
+    ? plants.filter((p) => p.id === activePlant.id)
+    : plants;
+
   // Filtered plants
-  const filteredPlants = plants.filter((p) => {
+  const filteredPlants = scopedPlants.filter((p) => {
     const matchesSearch =
       p.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
       p.code.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -187,10 +192,10 @@ export default function PlantManagement() {
   });
 
   // KPI Calculations
-  const totalPlants = plants.length;
-  const activePlantsCount = plants.filter((p) => p.status === 'active').length;
-  const totalCapacity = plants.reduce((sum, p) => sum + (Number(p.capacityPerHour) || 0), 0);
-  const totalOperators = plants.reduce((sum, p) => sum + (p.userCount || 0), 0);
+  const totalPlants = scopedPlants.length;
+  const activePlantsCount = scopedPlants.filter((p) => p.status === 'active').length;
+  const totalCapacity = scopedPlants.reduce((sum, p) => sum + (Number(p.capacityPerHour) || 0), 0);
+  const totalOperators = scopedPlants.reduce((sum, p) => sum + (p.userCount || 0), 0);
 
   return (
     <div className="space-y-6">
@@ -198,15 +203,15 @@ export default function PlantManagement() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <div className="flex items-center gap-2">
-            <h1 className="text-2xl font-bold tracking-tight text-foreground flex items-center gap-2">
-              <Factory className="h-6 w-6 text-primary" />
+            <h1 className="text-2xl font-bold tracking-tight text-[#263746] flex items-center gap-2">
+              <Factory className="h-6 w-6 text-[#F28C00]" />
               Plant Management
             </h1>
-            <Badge variant="outline" className="text-xs bg-amber-500/10 text-amber-400 border-amber-500/20">
-              Admin Terminal
+            <Badge variant="outline" className="text-xs bg-[#263746]/5 text-[#263746] border-[#E2E8F0]">
+              Enterprise Admin
             </Badge>
           </div>
-          <p className="text-sm text-muted-foreground mt-0.5">
+          <p className="text-sm text-[#64748B] mt-0.5">
             Configure RMC plants, production batching capacity, geographic locations, and active operator rosters.
           </p>
         </div>
@@ -225,7 +230,7 @@ export default function PlantManagement() {
           <Button
             size="sm"
             onClick={handleOpenAddDialog}
-            className="gap-1.5 shadow-sm"
+            className="gap-1.5"
           >
             <Plus className="h-4 w-4" />
             Add Plant Terminal
@@ -235,49 +240,49 @@ export default function PlantManagement() {
 
       {/* KPI Stats */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <Card className="bg-card/70 border-border/70 backdrop-blur-sm">
+        <Card className="bg-white border-[#E2E8F0]">
           <CardHeader className="p-4 pb-2 flex flex-row items-center justify-between">
-            <span className="text-xs font-medium text-muted-foreground">Total Plants</span>
-            <Building2 className="h-4 w-4 text-primary" />
+            <span className="text-xs font-semibold uppercase tracking-wide text-[#64748B]">Total Plants</span>
+            <Building2 className="h-4 w-4 text-[#263746]" />
           </CardHeader>
           <CardContent className="p-4 pt-0">
-            <div className="text-2xl font-bold text-foreground">{totalPlants}</div>
-            <p className="text-xs text-muted-foreground mt-1">Multi-location network</p>
+            <div className="text-2xl font-bold text-[#F28C00] tabular-nums">{totalPlants}</div>
+            <p className="text-xs text-[#64748B] mt-1">Multi-location network</p>
           </CardContent>
         </Card>
 
-        <Card className="bg-card/70 border-border/70 backdrop-blur-sm">
+        <Card className="bg-white border-[#E2E8F0]">
           <CardHeader className="p-4 pb-2 flex flex-row items-center justify-between">
-            <span className="text-xs font-medium text-muted-foreground">Active Production</span>
-            <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+            <span className="text-xs font-semibold uppercase tracking-wide text-[#64748B]">Active Production</span>
+            <CheckCircle2 className="h-4 w-4 text-emerald-600" />
           </CardHeader>
           <CardContent className="p-4 pt-0">
-            <div className="text-2xl font-bold text-emerald-400">{activePlantsCount}</div>
-            <p className="text-xs text-muted-foreground mt-1">Ready for weighment & batching</p>
+            <div className="text-2xl font-bold text-emerald-600 tabular-nums">{activePlantsCount}</div>
+            <p className="text-xs text-[#64748B] mt-1">Ready for weighment & batching</p>
           </CardContent>
         </Card>
 
-        <Card className="bg-card/70 border-border/70 backdrop-blur-sm">
+        <Card className="bg-white border-[#E2E8F0]">
           <CardHeader className="p-4 pb-2 flex flex-row items-center justify-between">
-            <span className="text-xs font-medium text-muted-foreground">Combined Capacity</span>
-            <Gauge className="h-4 w-4 text-blue-500" />
+            <span className="text-xs font-semibold uppercase tracking-wide text-[#64748B]">Combined Capacity</span>
+            <Gauge className="h-4 w-4 text-[#56A9E8]" />
           </CardHeader>
           <CardContent className="p-4 pt-0">
-            <div className="text-2xl font-bold text-blue-400">{totalCapacity} <span className="text-sm font-normal text-slate-400">m³/hr</span></div>
-            <p className="text-xs text-muted-foreground mt-1">Max rated output across all plants</p>
+            <div className="text-2xl font-bold text-[#263746] tabular-nums">{totalCapacity} <span className="text-sm font-medium text-[#64748B]">m³/hr</span></div>
+            <p className="text-xs text-[#64748B] mt-1">Max rated output across plants</p>
           </CardContent>
         </Card>
 
-        <Card className="bg-card/70 border-border/70 backdrop-blur-sm">
+        <Card className="bg-white border-[#E2E8F0]">
           <CardHeader className="p-4 pb-2 flex flex-row items-center justify-between">
-            <span className="text-xs font-medium text-muted-foreground">Currently Monitored</span>
-            <Radio className="h-4 w-4 text-amber-500 animate-pulse" />
+            <span className="text-xs font-semibold uppercase tracking-wide text-[#64748B]">Currently Monitored</span>
+            <Radio className="h-4 w-4 text-[#F28C00] animate-pulse" />
           </CardHeader>
           <CardContent className="p-4 pt-0">
-            <div className="text-base font-bold text-amber-300 truncate" title={activePlant?.name}>
-              {activePlant?.code || 'PLANT_001'}
+            <div className="text-base font-bold text-[#263746] truncate" title={activePlant?.name}>
+              {activePlant?.code || 'ALL'}
             </div>
-            <p className="text-xs text-muted-foreground mt-1 truncate">
+            <p className="text-xs text-[#64748B] mt-1 truncate">
               {activePlant?.name.split('•')[1]?.trim() || activePlant?.name || 'All Plants'}
             </p>
           </CardContent>
@@ -285,22 +290,22 @@ export default function PlantManagement() {
       </div>
 
       {/* Filter and Search Bar */}
-      <Card className="bg-card/50 border-border/70">
+      <Card className="bg-white border-[#E2E8F0]">
         <CardContent className="p-4">
           <div className="flex flex-col md:flex-row items-stretch md:items-center gap-3">
             <div className="relative flex-1">
-              <Search className="h-4 w-4 text-muted-foreground absolute left-3 top-3" />
+              <Search className="h-4 w-4 text-[#64748B] absolute left-3 top-3" />
               <Input
                 placeholder="Search by plant code, name, city, or address..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="pl-9 bg-background/80"
+                className="pl-9"
               />
             </div>
 
             <div className="w-full md:w-52">
               <Select value={statusFilter} onValueChange={setStatusFilter}>
-                <SelectTrigger className="bg-background/80">
+                <SelectTrigger className="bg-white border-[#E2E8F0]">
                   <SelectValue placeholder="Status" />
                 </SelectTrigger>
                 <SelectContent>

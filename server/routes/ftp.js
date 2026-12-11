@@ -116,7 +116,7 @@ router.get('/plates', async (req, res) => {
   }
 });
 
-// GET /api/ftp/file?path=/...&user=sarath
+// GET /api/ftp/file?path=/...&user=demo
 router.get('/file', async (req, res) => {
   try {
     const remotePath = req.query.path;
@@ -149,7 +149,7 @@ router.post('/upload', upload.single('image'), async (req, res) => {
     const cameraName = req.body.cameraName || 'Weighbridge Camera';
     const cameraIp = req.body.cameraIp || req.body.ip || null;
     const gateType = req.body.gateType || null;
-    const targetUser = req.body.targetUser || req.body.user || 'sarath';
+    const targetUser = req.body.targetUser || req.body.user || ftpService.config.cameraUser || 'demo';
 
     if (req.file) {
       buffer = req.file.buffer;

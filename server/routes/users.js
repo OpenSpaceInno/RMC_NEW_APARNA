@@ -1,12 +1,18 @@
 import express from 'express';
 import { pool } from '../db.js';
 import { normalizeColor } from './roles.js';
-import { hashPassword, getRequestUser, isSuperAdminUser } from '../auth-security.js';
+import {
+  hashPassword,
+  isMaskedPlaceholder,
+  getCallerRbacContext,
+  requirePermission,
+} from '../security.js';
 
 const router = express.Router();
 
 export const formatUser = (u) => {
-  const isGlobal = u.role_id === 'super_admin' || (u.role_id === 'admin' && (!u.plant_id || u.plant_id === 'all'));
+  const isSuper = u.role_id === 'super_admin' || u.role_id === 'superadmin';
+  const hasAllPlants = isSuper || u.role_id === 'admin' || u.plant_id === 'all';
   return {
     id: u.id,
     username: u.username,
@@ -15,45 +21,78 @@ export const formatUser = (u) => {
     roleId: u.role_id,
     roleName: u.role_name_actual || u.role_name,
     roleColor: normalizeColor(u.role_color),
-    plantId: isGlobal ? 'all' : (u.plant_id || 'PL01'),
-    plantName: isGlobal ? 'All Plants (Super Admin)' : (u.plant_name || 'Plant 01 • Shamshabad Central'),
-    phone: u.phone,
-    department: u.department,
-    shift: u.shift,
-    status: u.status,
-    avatar: u.avatar,
+    plantId: hasAllPlants ? 'all' : (u.plant_id || 'PL01'),
+    plantName: isSuper ? 'All Plants (Super Admin)' : hasAllPlants ? 'All Plants' : (u.plant_name || 'Plant 01 • Shamshabad Central'),
+    phone: u.phone || '',
+    department: u.department || '',
+    shift: u.shift || '',
+    status: u.status || 'active',
+    avatar: u.avatar || null,
+    allowPrintImages: Boolean(u.allow_print_images),
     lastLogin: u.last_login,
     createdAt: u.created_at,
-    updatedAt: u.updated_at
+    updatedAt: u.updated_at,
   };
 };
 
-// GET /api/users
+async function logUserAudit(ctx, action, entityId, details, severity = 'info') {
+  try {
+    const id = `AUD-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    const performedBy = ctx?.user
+      ? { id: ctx.user.id, name: ctx.user.name, role: ctx.role?.name || ctx.user.role_name }
+      : { id: 'system', name: 'System', role: 'system' };
+    await pool.query(
+      `INSERT INTO audit_logs (id, module, action, entity_id, entity_type, performed_by, details, severity, user_id, user_name, status)
+       VALUES (?, 'users', ?, ?, 'USER', ?, ?, ?, ?, ?, 'SUCCESS')`,
+      [id, action, entityId, JSON.stringify(performedBy), details, severity, performedBy.id, performedBy.name]
+    );
+  } catch {
+    // non-fatal
+  }
+}
+
+// GET /api/users & /api/auth/users
 router.get('/', async (req, res) => {
   try {
-    const caller = await getRequestUser(req);
+    const ctx = req.rbac || (await getCallerRbacContext(req));
     const { roleId, status, department, plantId, search } = req.query;
     let query = `
-      SELECT u.*, r.color as role_color, r.name as role_name_actual 
-      FROM users u 
-      LEFT JOIN roles r ON u.role_id = r.id 
+      SELECT u.id, u.username, u.name, u.email, u.role_id, u.role_name,
+             u.phone, u.department, u.shift, u.status, u.avatar,
+             u.allow_print_images, u.last_login, u.plant_id, u.plant_name,
+             u.created_at, u.updated_at,
+             r.color as role_color, r.name as role_name_actual
+      FROM users u
+      LEFT JOIN roles r ON u.role_id = r.id
       WHERE 1=1
     `;
     const params = [];
 
-    if (caller && !isSuperAdminUser(caller)) {
-      // Plant Users strictly see users belonging to their own plant (never global super admins or other plants)
-      const callerPlantId = caller.plant_id || 'PL01';
-      query += ` AND u.plant_id = ? AND u.role_id NOT IN ('super_admin', 'admin')`;
+    if (ctx && !ctx.hasAllPlantsAccess) {
+      const callerPlantId = ctx.user.plant_id || 'PL01';
+      query += ` AND u.plant_id = ? AND u.role_id != 'super_admin'`;
       params.push(callerPlantId);
-    } else if (plantId && plantId !== 'all') {
-      query += ' AND u.plant_id = ?';
-      params.push(plantId);
+    } else {
+      if (ctx && !ctx.isSuperAdmin) {
+        query += ` AND u.role_id != 'super_admin'`;
+      }
+      if (plantId && plantId !== 'all') {
+        query += ' AND u.plant_id = ?';
+        params.push(plantId);
+      }
     }
-
-    if (roleId && roleId !== 'all') { query += ' AND u.role_id = ?'; params.push(roleId); }
-    if (status && status !== 'all') { query += ' AND u.status = ?'; params.push(status); }
-    if (department && department !== 'all') { query += ' AND u.department = ?'; params.push(department); }
+    if (roleId && roleId !== 'all') {
+      query += ' AND u.role_id = ?';
+      params.push(roleId);
+    }
+    if (status && status !== 'all') {
+      query += ' AND u.status = ?';
+      params.push(status);
+    }
+    if (department && department !== 'all') {
+      query += ' AND u.department = ?';
+      params.push(department);
+    }
     if (search) {
       query += ' AND (u.name LIKE ? OR u.username LIKE ? OR u.email LIKE ? OR u.phone LIKE ?)';
       const s = `%${search}%`;
@@ -72,7 +111,13 @@ router.get('/', async (req, res) => {
 router.get('/:id', async (req, res) => {
   try {
     const [rows] = await pool.query(
-      `SELECT u.*, r.color as role_color FROM users u LEFT JOIN roles r ON u.role_id = r.id WHERE u.id = ?`,
+      `SELECT u.id, u.username, u.name, u.email, u.role_id, u.role_name,
+              u.phone, u.department, u.shift, u.status, u.avatar,
+              u.allow_print_images, u.last_login, u.plant_id, u.plant_name,
+              u.created_at, u.updated_at,
+              r.color as role_color, r.name as role_name_actual
+       FROM users u LEFT JOIN roles r ON u.role_id = r.id
+       WHERE u.id = ?`,
       [req.params.id]
     );
     if (rows.length === 0) return res.status(404).json({ error: 'User not found' });
@@ -82,94 +127,81 @@ router.get('/:id', async (req, res) => {
   }
 });
 
-// POST /api/users
-router.post('/', async (req, res) => {
+// POST /api/users & /api/auth/users
+router.post('/', requirePermission('users:create', 'users:manage'), async (req, res) => {
   try {
-    const caller = await getRequestUser(req);
+    const ctx = req.rbac || (await getCallerRbacContext(req));
     const u = req.body;
-    const id = u.id || `USR-${String(Math.floor(100 + Math.random() * 900))}`;
 
-    let requestedRoleId = u.roleId || 'weighbridge_operator';
-    let requestedPlantId = u.plantId;
-
-    if (caller && !isSuperAdminUser(caller)) {
-      if (caller.role_id !== 'plant_user') {
-        return res.status(403).json({ error: 'You do not have permission to create users.' });
-      }
-      if (requestedRoleId !== 'weighbridge_operator') {
-        return res.status(403).json({ error: 'Plant users can only create users with the Weighbridge Operator role.' });
-      }
-      requestedPlantId = caller.plant_id || 'PL01';
+    if (!u.username || !u.name || !u.email) {
+      return res.status(400).json({ error: 'Username, name, and email are required.' });
+    }
+    if (!u.password || isMaskedPlaceholder(u.password)) {
+      return res.status(400).json({ error: 'A valid password is required.' });
     }
 
-    // Check role
-    const [roleRows] = await pool.query('SELECT * FROM roles WHERE id = ?', [requestedRoleId]);
-    const roleName = roleRows.length > 0 ? roleRows[0].name : (u.roleName || 'Operator');
-    const roleId = roleRows.length > 0 ? roleRows[0].id : requestedRoleId;
-
-    const cleanUsername = (u.username || '').trim();
-    const cleanEmail = (u.email && u.email.trim()) ? u.email.trim() : `${cleanUsername}@aparna-rmc.com`;
-
-    // Check unique username and email
-    const [existing] = await pool.query('SELECT id FROM users WHERE username = ? OR email = ?', [cleanUsername, cleanEmail]);
-    if (existing.length > 0) {
-      return res.status(400).json({ error: 'Username or email already exists in system' });
+    const requestedRoleId = u.roleId || 'weighbridge_operator';
+    if ((requestedRoleId === 'super_admin' || requestedRoleId === 'superadmin') && !ctx.isSuperAdmin) {
+      return res.status(403).json({ error: 'Only Super Admin can assign the super_admin role.' });
     }
 
-    const initialPassword = u.password || 'SecurePassword@2026';
-    const pwdHash = hashPassword(initialPassword);
-    const isGlobalRole = roleId === 'super_admin' || (roleId === 'admin' && requestedPlantId === 'all');
-    const plantId = isGlobalRole && (!requestedPlantId || requestedPlantId === 'all')
+    const [dup] = await pool.query(
+      'SELECT id FROM users WHERE username = ? OR email = ? LIMIT 1',
+      [u.username.trim(), u.email.trim()]
+    );
+    if (dup.length > 0) {
+      return res.status(400).json({ error: 'Username or email already exists.' });
+    }
+
+    const [roleRows] = await pool.query('SELECT id, name FROM roles WHERE id = ? LIMIT 1', [requestedRoleId]);
+    const resolvedRoleName = roleRows[0]?.name || u.roleName || requestedRoleId;
+
+    const id = u.id || `USR-${Date.now().toString().slice(-6)}`;
+    const passwordHash = hashPassword(u.password);
+    const allowPrintImages = Boolean(u.allowPrintImages ?? (requestedRoleId === 'super_admin' || requestedRoleId === 'admin'));
+
+    const isTargetSuper = requestedRoleId === 'super_admin' || requestedRoleId === 'superadmin';
+    const isTargetAdmin = requestedRoleId === 'admin';
+    const isTargetAllPlants = isTargetSuper || isTargetAdmin;
+    let resolvedPlantId = isTargetAllPlants
       ? 'all'
-      : (requestedPlantId && requestedPlantId !== 'all' ? requestedPlantId : 'PL01');
-
-    let plantName = u.plantName;
-    if (plantId === 'all') {
-      plantName = 'All Plants (Super Admin)';
-    } else {
-      const [pRows] = await pool.query('SELECT name FROM plants WHERE id = ? LIMIT 1', [plantId]).catch(() => [[]]);
-      if (pRows && pRows.length > 0) {
-        plantName = pRows[0].name;
-      } else if (!plantName) {
-        plantName = 'Plant 01 • Shamshabad Central';
-      }
+      : !ctx.hasAllPlantsAccess
+        ? (ctx.user.plant_id || 'PL01')
+        : (u.plantId && u.plantId !== 'all' ? u.plantId : 'PL01');
+    let resolvedPlantName = isTargetSuper ? 'All Plants (Super Admin)' : isTargetAdmin ? 'All Plants' : (u.plantName || '');
+    if (!isTargetAllPlants) {
+      const [pRows] = await pool.query('SELECT name FROM plants WHERE id = ? LIMIT 1', [resolvedPlantId]).catch(() => [[]]);
+      if (pRows && pRows.length > 0) resolvedPlantName = pRows[0].name;
+      if (!resolvedPlantName) resolvedPlantName = 'Plant 01 • Shamshabad Central';
     }
 
     await pool.query(
-      `INSERT INTO users (id, username, name, email, password_hash, role_id, role_name, plant_id, plant_name, phone, department, shift, status, avatar)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO users (id, username, name, email, password_hash, role_id, role_name, phone, department, shift, status, avatar, allow_print_images, plant_id, plant_name)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
-        cleanUsername,
-        u.name,
-        cleanEmail,
-        pwdHash,
-        roleId,
-        roleName,
-        plantId,
-        plantName,
+        u.username.trim(),
+        u.name.trim(),
+        u.email.trim(),
+        passwordHash,
+        requestedRoleId,
+        resolvedRoleName,
         u.phone || null,
         u.department || 'Operations',
-        u.shift || 'General Shift',
+        u.shift || 'General',
         u.status || 'active',
-        u.avatar || `https://images.unsplash.com/photo-${1500000000000 + Math.floor(Math.random() * 100000)}?w=150`
+        u.avatar || null,
+        allowPrintImages,
+        resolvedPlantId,
+        resolvedPlantName,
       ]
     );
 
-    // Audit logging for user creation
-    await pool.query(
-      `INSERT INTO audit_logs (id, module, action, entity_id, entity_type, performed_by, details, severity)
-       VALUES (?, 'USERS', 'USER_CREATED', ?, 'USER', ?, ?, 'info')`,
-      [
-        `AUD-${Date.now()}-${Math.floor(Math.random()*1000)}`,
-        id,
-        JSON.stringify({ userId: caller?.id || 'ADMIN', username: caller?.username || 'superadmin' }),
-        `Operator account '${cleanUsername}' (${u.name}) registered with role '${roleName}' at plant '${plantName}'`
-      ]
-    ).catch(e => console.warn('Audit log write error:', e.message));
+    await logUserAudit(ctx, 'CREATE_USER', id, `Created user '${u.username}' with role '${resolvedRoleName}'`);
 
     const [created] = await pool.query(
-      `SELECT u.*, r.color as role_color, r.name as role_name_actual FROM users u LEFT JOIN roles r ON u.role_id = r.id WHERE u.id = ?`,
+      `SELECT u.*, r.color as role_color, r.name as role_name_actual
+       FROM users u LEFT JOIN roles r ON u.role_id = r.id WHERE u.id = ?`,
       [id]
     );
     res.status(201).json(formatUser(created[0]));
@@ -178,96 +210,108 @@ router.post('/', async (req, res) => {
   }
 });
 
-// PUT /api/users/:id
+// PUT /api/users/:id & /api/auth/users/:id
 router.put('/:id', async (req, res) => {
   try {
-    const caller = await getRequestUser(req);
+    const ctx = req.rbac || (await getCallerRbacContext(req));
+    if (!ctx) return res.status(401).json({ error: 'Authentication required.' });
+
+    const targetId = req.params.id;
     const u = req.body;
-    const { id } = req.params;
+    const keys = Object.keys(u);
+    const isOnlyPrintImagesToggle =
+      keys.length > 0 && keys.every((k) => k === 'allowPrintImages' || k === 'allow_print_images');
 
-    const [existing] = await pool.query('SELECT * FROM users WHERE id = ?', [id]);
-    if (existing.length === 0) return res.status(404).json({ error: 'User not found' });
-
-    if (caller && !isSuperAdminUser(caller)) {
-      if (caller.role_id !== 'plant_user') {
-        return res.status(403).json({ error: 'You do not have permission to update users.' });
+    if (isOnlyPrintImagesToggle) {
+      if (!ctx.hasAnyPermission('users:print_images_control', 'users:edit', 'users:manage')) {
+        return res.status(403).json({ error: 'Missing permission: users:print_images_control or users:edit' });
       }
-      if (existing[0].plant_id !== caller.plant_id || existing[0].role_id !== 'weighbridge_operator') {
-        return res.status(403).json({ error: 'Plant users can only manage Weighbridge Operators within their own plant.' });
-      }
-      if (u.roleId && u.roleId !== 'weighbridge_operator') {
-        return res.status(403).json({ error: 'Plant users can only assign the Weighbridge Operator role.' });
-      }
-      u.roleId = 'weighbridge_operator';
-      u.plantId = caller.plant_id;
+    } else if (!ctx.hasAnyPermission('users:edit', 'users:manage')) {
+      return res.status(403).json({ error: 'Missing permission: users:edit' });
     }
 
-    let roleName = existing[0].role_name;
-    if (u.roleId) {
-      const [roleRows] = await pool.query('SELECT name FROM roles WHERE id = ?', [u.roleId]);
-      if (roleRows.length > 0) roleName = roleRows[0].name;
+    const [existingRows] = await pool.query('SELECT * FROM users WHERE id = ? LIMIT 1', [targetId]);
+    if (existingRows.length === 0) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+    const existing = existingRows[0];
+
+    const targetIsSuperAdmin = existing.role_id === 'super_admin' || existing.role_id === 'superadmin';
+    if (targetIsSuperAdmin && !ctx.isSuperAdmin) {
+      return res.status(403).json({ error: 'Only Super Admin can edit a super_admin account.' });
     }
 
-    let resolvedPlantName = u.plantName;
-    if (u.plantId === 'all') {
-      resolvedPlantName = 'All Plants (Super Admin)';
-    } else if (u.plantId) {
-      const [pRows] = await pool.query('SELECT name FROM plants WHERE id = ? LIMIT 1', [u.plantId]).catch(() => [[]]);
-      if (pRows && pRows.length > 0) resolvedPlantName = pRows[0].name;
+    const nextRoleId = u.roleId || existing.role_id;
+    if ((nextRoleId === 'super_admin' || nextRoleId === 'superadmin') && !ctx.isSuperAdmin) {
+      return res.status(403).json({ error: 'Only Super Admin can assign the super_admin role.' });
     }
 
-    let passwordClause = '';
-    const extraParams = [];
-    if (u.password && typeof u.password === 'string' && u.password.trim()) {
-      passwordClause = ', password_hash = ?';
-      extraParams.push(hashPassword(u.password.trim()));
+    let nextRoleName = existing.role_name;
+    if (nextRoleId !== existing.role_id || u.roleName) {
+      const [roleRows] = await pool.query('SELECT name FROM roles WHERE id = ? LIMIT 1', [nextRoleId]);
+      nextRoleName = roleRows[0]?.name || u.roleName || nextRoleId;
+    }
+
+    const nextPasswordHash =
+      u.password && !isMaskedPlaceholder(u.password)
+        ? hashPassword(u.password)
+        : existing.password_hash;
+
+    const nextAllowPrintImages =
+      u.allowPrintImages !== undefined
+        ? Boolean(u.allowPrintImages)
+        : u.allow_print_images !== undefined
+          ? Boolean(u.allow_print_images)
+          : Boolean(existing.allow_print_images);
+
+    const nextIsSuper = nextRoleId === 'super_admin' || nextRoleId === 'superadmin';
+    const nextIsAdmin = nextRoleId === 'admin';
+    const nextIsAllPlants = nextIsSuper || nextIsAdmin;
+    let nextPlantId = nextIsAllPlants
+      ? 'all'
+      : !ctx.hasAllPlantsAccess
+        ? (ctx.user.plant_id || existing.plant_id || 'PL01')
+        : (u.plantId && u.plantId !== 'all' ? u.plantId : (existing.plant_id && existing.plant_id !== 'all' ? existing.plant_id : 'PL01'));
+    let nextPlantName = nextIsSuper ? 'All Plants (Super Admin)' : nextIsAdmin ? 'All Plants' : (u.plantName || existing.plant_name || '');
+    if (!nextIsAllPlants) {
+      const [pRows] = await pool.query('SELECT name FROM plants WHERE id = ? LIMIT 1', [nextPlantId]).catch(() => [[]]);
+      if (pRows && pRows.length > 0) nextPlantName = pRows[0].name;
+      if (!nextPlantName) nextPlantName = 'Plant 01 • Shamshabad Central';
     }
 
     await pool.query(
-      `UPDATE users SET
-        name = COALESCE(?, name),
-        email = COALESCE(?, email),
-        phone = COALESCE(?, phone),
-        department = COALESCE(?, department),
-        shift = COALESCE(?, shift),
-        role_id = COALESCE(?, role_id),
-        role_name = COALESCE(?, role_name),
-        plant_id = COALESCE(?, plant_id),
-        plant_name = COALESCE(?, plant_name),
-        status = COALESCE(?, status)
-        ${passwordClause}
-      WHERE id = ?`,
+      `UPDATE users
+       SET username = ?, name = ?, email = ?, password_hash = ?,
+           role_id = ?, role_name = ?, phone = ?, department = ?,
+           shift = ?, status = ?, allow_print_images = ?, plant_id = ?, plant_name = ?
+       WHERE id = ?`,
       [
-        u.name,
-        u.email,
-        u.phone,
-        u.department,
-        u.shift,
-        u.roleId,
-        roleName,
-        u.plantId,
-        resolvedPlantName,
-        u.status,
-        ...extraParams,
-        id
+        u.username ?? existing.username,
+        u.name ?? existing.name,
+        u.email ?? existing.email,
+        nextPasswordHash,
+        nextRoleId,
+        nextRoleName,
+        u.phone !== undefined ? u.phone : existing.phone,
+        u.department !== undefined ? u.department : existing.department,
+        u.shift !== undefined ? u.shift : existing.shift,
+        u.status ?? existing.status,
+        nextAllowPrintImages,
+        nextPlantId,
+        nextPlantName,
+        targetId,
       ]
     );
 
-    // Audit logging for user updates
-    await pool.query(
-      `INSERT INTO audit_logs (id, module, action, entity_id, entity_type, performed_by, details, severity)
-       VALUES (?, 'USERS', 'USER_UPDATED', ?, 'USER', ?, ?, 'info')`,
-      [
-        `AUD-${Date.now()}-${Math.floor(Math.random()*1000)}`,
-        id,
-        JSON.stringify({ userId: caller?.id || 'ADMIN', username: caller?.username || 'superadmin' }),
-        `Operator profile '${existing[0].username}' (${u.name || existing[0].name}) updated${u.password ? ' (Password changed)' : ''}`
-      ]
-    ).catch(e => console.warn('Audit log write error:', e.message));
+    const actionDesc = isOnlyPrintImagesToggle
+      ? `Updated allow_print_images=${nextAllowPrintImages} for '${existing.username}'`
+      : `Updated user '${u.username || existing.username}'`;
+    await logUserAudit(ctx, 'UPDATE_USER', targetId, actionDesc);
 
     const [updated] = await pool.query(
-      `SELECT u.*, r.color as role_color, r.name as role_name_actual FROM users u LEFT JOIN roles r ON u.role_id = r.id WHERE u.id = ?`,
-      [id]
+      `SELECT u.*, r.color as role_color, r.name as role_name_actual
+       FROM users u LEFT JOIN roles r ON u.role_id = r.id WHERE u.id = ?`,
+      [targetId]
     );
     res.json(formatUser(updated[0]));
   } catch (error) {
@@ -275,53 +319,26 @@ router.put('/:id', async (req, res) => {
   }
 });
 
-// PUT /api/users/:id/status
-router.put('/:id/status', async (req, res) => {
+// DELETE /api/users/:id & /api/auth/users/:id
+router.delete('/:id', requirePermission('users:delete', 'users:manage'), async (req, res) => {
   try {
-    const caller = await getRequestUser(req);
-    const { status } = req.body;
-    if (!status || !['active', 'inactive', 'suspended'].includes(status)) {
-      return res.status(400).json({ error: 'Invalid status' });
+    const ctx = req.rbac || (await getCallerRbacContext(req));
+    const targetId = req.params.id;
+
+    if (ctx.user.id === targetId) {
+      return res.status(400).json({ error: 'You cannot delete your own active account.' });
     }
 
-    const [existing] = await pool.query('SELECT * FROM users WHERE id = ?', [req.params.id]);
-    if (existing.length === 0) return res.status(404).json({ error: 'User not found' });
+    const [rows] = await pool.query('SELECT * FROM users WHERE id = ? LIMIT 1', [targetId]);
+    if (rows.length === 0) return res.status(404).json({ error: 'User not found' });
 
-    if (caller && !isSuperAdminUser(caller)) {
-      if (caller.role_id !== 'plant_user' || existing[0].plant_id !== caller.plant_id || existing[0].role_id !== 'weighbridge_operator') {
-        return res.status(403).json({ error: 'Plant users can only change status of Weighbridge Operators in their own plant.' });
-      }
+    if (rows[0].role_id === 'super_admin' || rows[0].role_id === 'superadmin') {
+      return res.status(403).json({ error: 'Super Admin accounts cannot be deleted.' });
     }
 
-    await pool.query('UPDATE users SET status = ? WHERE id = ?', [status, req.params.id]);
-    const [updated] = await pool.query(
-      `SELECT u.*, r.color as role_color, r.name as role_name_actual FROM users u LEFT JOIN roles r ON u.role_id = r.id WHERE u.id = ?`,
-      [req.params.id]
-    );
-    res.json(formatUser(updated[0]));
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// DELETE /api/users/:id
-router.delete('/:id', async (req, res) => {
-  try {
-    const caller = await getRequestUser(req);
-    if (req.params.id === 'USR-001' || req.params.id === 'USR-SUPER-001') {
-      return res.status(400).json({ error: 'Root administrator account cannot be deleted.' });
-    }
-
-    if (caller && !isSuperAdminUser(caller)) {
-      const [existing] = await pool.query('SELECT * FROM users WHERE id = ?', [req.params.id]);
-      if (existing.length === 0) return res.status(404).json({ error: 'User not found' });
-      if (caller.role_id !== 'plant_user' || existing[0].plant_id !== caller.plant_id || existing[0].role_id !== 'weighbridge_operator') {
-        return res.status(403).json({ error: 'Plant users can only delete Weighbridge Operators in their own plant.' });
-      }
-    }
-
-    await pool.query('DELETE FROM users WHERE id = ?', [req.params.id]);
-    res.json({ success: true, message: 'User deleted successfully' });
+    await pool.query('DELETE FROM users WHERE id = ?', [targetId]);
+    await logUserAudit(ctx, 'DELETE_USER', targetId, `Deleted user '${rows[0].username}'`, 'warning');
+    res.json({ success: true, message: 'User deleted' });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }

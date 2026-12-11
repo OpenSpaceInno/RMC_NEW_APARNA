@@ -56,7 +56,7 @@ const DEFAULT_CAMERAS: CameraTile[] = [
     location: 'Gate Entry',
     hlsUrl: '/hls/live_cam1/index.m3u8',
     defaultPlate: 'MH 12 RN 4501',
-    targetRoute: '/gate-monitor',
+    targetRoute: '/weighbridge',
     showOnDashboard: true,
     status: 'online',
   },
@@ -163,11 +163,9 @@ export function PlantHeadCameraSurveillance() {
             }
 
             const loc = (c.location || 'entry').toLowerCase();
-            const targetRoute = loc.includes('weigh') 
-              ? '/weighbridge' 
-              : loc.includes('exit') 
+            const targetRoute = loc.includes('exit') 
               ? '/exit-verification' 
-              : '/gate-monitor';
+              : '/weighbridge';
 
             const roleDesc = loc.includes('weigh') 
               ? 'Toledo Platform & Wheel Deck' 
@@ -690,14 +688,6 @@ export function PlantHeadCameraSurveillance() {
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => navigate('/gate-monitor')}
-                className="h-7 text-xs border-neutral-700 text-neutral-200 hover:bg-neutral-800"
-              >
-                Gate Monitor
-              </Button>
               <Button
                 variant="outline"
                 size="sm"

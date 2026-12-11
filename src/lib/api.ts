@@ -39,6 +39,12 @@ import type {
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || (import.meta.env.DEV ? 'http://localhost:3001/api' : '/api');
 
+export function getAuthStorage(): Storage | null {
+  if (typeof window === 'undefined') return null;
+  const isCapacitorNative = Boolean((window as any)?.Capacitor?.isNativePlatform?.());
+  return isCapacitorNative ? window.localStorage : window.sessionStorage;
+}
+
 class ApiClient {
   private baseUrl: string;
 
@@ -48,10 +54,11 @@ class ApiClient {
 
   private async request<T>(endpoint: string, options?: RequestInit): Promise<T> {
     const url = `${this.baseUrl}${endpoint}`;
-    const token = typeof localStorage !== 'undefined' ? localStorage.getItem('rmc_auth_token') : null;
+    const storage = getAuthStorage();
+    const token = storage ? storage.getItem('rmc_auth_token') : null;
     let userId = '';
     try {
-      const storedUser = typeof localStorage !== 'undefined' ? localStorage.getItem('rmc_auth_user') : null;
+      const storedUser = storage ? storage.getItem('rmc_auth_user') : null;
       if (storedUser) userId = JSON.parse(storedUser).id;
     } catch (e) {}
 
@@ -66,6 +73,12 @@ class ApiClient {
       ...options,
       headers,
     });
+
+    if (response.status === 401 && !endpoint.includes('/auth/login')) {
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('rmc_auth_expired'));
+      }
+    }
 
     if (!response.ok) {
       const error = await response.json().catch(() => ({ error: 'Request failed' }));
@@ -327,6 +340,148 @@ class ApiClient {
 
   async getWeighSlip(slipNumber: string) {
     return this.request<any>(`/weighbridge/slips/${slipNumber}`);
+  }
+
+  async getWeighbridgeMovements(params?: { plantId?: string; status?: string; limit?: number }) {
+    const qs = params ? '?' + new URLSearchParams(params as any).toString() : '';
+    return this.request<any[]>(`/weighbridge/movements${qs}`);
+  }
+
+  async getVehicleGateState(params: { plantId?: string; vehicleRegNo?: string; latestGateType?: string }) {
+    const cleanParams: Record<string, string> = {};
+    if (params?.plantId) cleanParams.plantId = params.plantId;
+    if (params?.vehicleRegNo) cleanParams.vehicleRegNo = params.vehicleRegNo;
+    if (params?.latestGateType) cleanParams.latestGateType = params.latestGateType;
+    const qs = Object.keys(cleanParams).length > 0 ? '?' + new URLSearchParams(cleanParams).toString() : '';
+    return this.request<{
+      plantId: string;
+      plantName: string;
+      vehicleRegNo: string;
+      suggestedDirection: 'in' | 'out';
+      reason: string;
+      openMovement: any | null;
+    }>(`/weighbridge/vehicle-state${qs}`);
+  }
+
+  async recordWeighbridgeCaptureEvent(data: {
+    plantId?: string;
+    plantName?: string;
+    vehicleRegNo: string;
+    direction: 'in' | 'out';
+    movementMode?: 'auto' | 'in' | 'out';
+    weightKg?: number | null;
+    capturedPhotos: Array<{
+      cameraId?: string;
+      cameraName?: string;
+      plantId?: string;
+      gateType?: string;
+      angle?: string;
+      filename?: string;
+      remotePath?: string;
+      ftpUrl?: string;
+      httpProxyUrl?: string;
+    }>;
+  }) {
+    return this.request<{
+      success: boolean;
+      action: 'in' | 'out';
+      tripCompleted: boolean;
+      tripPattern: string | null;
+      movement: any;
+    }>('/weighbridge/capture-event', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  async getAdminDashboardSummary(params?: { plantId?: string; dateRange?: 'today' | '7d' | '30d' | 'all' }) {
+    const cleanParams: Record<string, string> = {};
+    if (params?.plantId) cleanParams.plantId = params.plantId;
+    if (params?.dateRange) cleanParams.dateRange = params.dateRange;
+    const qs = Object.keys(cleanParams).length > 0 ? '?' + new URLSearchParams(cleanParams).toString() : '';
+    return this.request<{
+      success: boolean;
+      allowedComponents?: {
+        kpiSummary: boolean;
+        plantChart: boolean;
+        plantTable: boolean;
+        vehicleTrips: boolean;
+        recentCaptures: boolean;
+      };
+      summary: {
+        totalPlants: number;
+        scopePlantId: string;
+        dateRange: string;
+        vehiclesCurrentlyIn: number;
+        vehiclesCurrentlyOut?: number;
+        totalIn: number;
+        vehiclesOut: number;
+        completedTrips: number;
+        uniqueVehicles: number;
+        totalPhotos: number;
+      };
+      plantWise: Array<{
+        plantId: string;
+        plantCode: string;
+        plantName: string;
+        plantStatus: string;
+        location: string;
+        vehiclesCurrentlyIn: number;
+        vehiclesCurrentlyOut?: number;
+        totalIn: number;
+        vehiclesOut: number;
+        completedTrips: number;
+        uniqueVehicles: number;
+        totalPhotos: number;
+        lastActivityAt: string | null;
+      }>;
+      vehicleTripsByPlant: Array<{
+        plantId: string;
+        plantName: string;
+        vehicleRegNo: string;
+        inCount: number;
+        outCount: number;
+        completedTrips: number;
+        currentlyInCount: number;
+        currentlyOutCount?: number;
+        currentStatus: 'in' | 'out' | 'completed';
+        lastEntryTime: string | null;
+        lastExitTime: string | null;
+        lastActivityTime: string | null;
+        photoCount: number;
+      }>;
+      vehicleTripsTotal: Array<{
+        vehicleRegNo: string;
+        plantsVisited: string[];
+        plantCount: number;
+        inCount: number;
+        outCount: number;
+        completedTrips: number;
+        currentlyInCount: number;
+        currentlyOutCount?: number;
+        currentStatus: 'in' | 'out' | 'completed';
+        lastEntryTime: string | null;
+        lastExitTime: string | null;
+        lastActivityTime: string | null;
+        photoCount: number;
+      }>;
+      recentMovements: Array<{
+        id: string;
+        plantId: string;
+        plantName: string;
+        vehicleRegNo: string;
+        status: 'in' | 'out' | 'completed';
+        tripPattern?: string | null;
+        entryTime: string | null;
+        exitTime: string | null;
+        entryWeightKg: number | null;
+        exitWeightKg: number | null;
+        entryPhotos: any[];
+        exitPhotos: any[];
+        operatorId: string;
+        operatorName: string;
+      }>;
+    }>(`/dashboard/admin-summary${qs}`);
   }
 
   // ==================== WEIGHBRIDGE INDICATOR (SERIAL / TCP / WS) ====================
@@ -1229,6 +1384,163 @@ class ApiClient {
     }>('/ftp/test', {
       method: 'POST',
       body: JSON.stringify(data || {}),
+    });
+  }
+
+  // =========================================================================
+  // Auth Extensions (Logout & Change Password)
+  // =========================================================================
+  async logoutSession(signal?: AbortSignal) {
+    return this.request<{ success: boolean }>('/auth/logout', {
+      method: 'POST',
+      signal,
+    });
+  }
+
+  async changePassword(currentPassword: string, newPassword: string) {
+    return this.request<{ success: boolean; message: string }>('/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword }),
+    });
+  }
+
+  // =========================================================================
+  // Weighbridge Scale Devices (/api/weighbridge-devices)
+  // =========================================================================
+  async getWeighbridgeDevices() {
+    return this.request<any[]>('/weighbridge-devices');
+  }
+
+  async createWeighbridgeDevice(data: any) {
+    return this.request<any>('/weighbridge-devices', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  async updateWeighbridgeDevice(id: string, data: any) {
+    return this.request<any>(`/weighbridge-devices/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  }
+
+  async deleteWeighbridgeDevice(id: string) {
+    return this.request<{ success: boolean }>(`/weighbridge-devices/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async activateWeighbridgeDevice(id: string) {
+    return this.request<{ success: boolean; device: any }>(`/weighbridge-devices/${id}/activate`, {
+      method: 'POST',
+    });
+  }
+
+  // =========================================================================
+  // Printer Devices (/api/printers)
+  // =========================================================================
+  async getPrinters() {
+    return this.request<any[]>('/printers');
+  }
+
+  async createPrinter(data: any) {
+    return this.request<any>('/printers', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  async updatePrinter(id: string, data: any) {
+    return this.request<any>(`/printers/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  }
+
+  async deletePrinter(id: string) {
+    return this.request<{ success: boolean }>(`/printers/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async setDefaultPrinter(id: string) {
+    return this.request<{ success: boolean; printer: any }>(`/printers/${id}/default`, {
+      method: 'POST',
+    });
+  }
+
+  async testPrinter(id: string) {
+    return this.request<{ success: boolean; message: string }>(`/printers/${id}/test`, {
+      method: 'POST',
+    });
+  }
+
+  // =========================================================================
+  // FTP Profiles (/api/ftp-configs)
+  // =========================================================================
+  async getFtpConfigs() {
+    return this.request<any[]>('/ftp-configs');
+  }
+
+  async createFtpConfigProfile(data: any) {
+    return this.request<any>('/ftp-configs', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  async updateFtpConfigProfile(id: string, data: any) {
+    return this.request<any>(`/ftp-configs/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  }
+
+  async deleteFtpConfigProfile(id: string) {
+    return this.request<{ success: boolean }>(`/ftp-configs/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async activateFtpConfigProfile(id: string) {
+    return this.request<{ success: boolean; config: any }>(`/ftp-configs/${id}/activate`, {
+      method: 'POST',
+    });
+  }
+
+  async testFtpConfigProfile(data: any) {
+    return this.request<{ success: boolean; message?: string; error?: string }>('/ftp-configs/test', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  // =========================================================================
+  // Company & Settings (/api/company-settings)
+  // =========================================================================
+  async getCompanySettings() {
+    return this.request<any>('/company-settings');
+  }
+
+  async updateCompanySettings(data: any) {
+    return this.request<{ success: boolean; settings: any }>('/company-settings', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  }
+
+  async uploadCompanyLogo(logoUrl: string) {
+    return this.request<{ success: boolean; logoUrl: string }>('/company-settings/logo', {
+      method: 'POST',
+      body: JSON.stringify({ logoUrl }),
+    });
+  }
+
+  async testCompanyFtp(data: any) {
+    return this.request<{ success: boolean; message?: string; error?: string }>('/company-settings/test-ftp', {
+      method: 'POST',
+      body: JSON.stringify(data),
     });
   }
 }

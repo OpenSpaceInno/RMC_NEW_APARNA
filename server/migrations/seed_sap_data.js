@@ -80,9 +80,9 @@ export async function runSapMigration() {
     console.warn('Note on weighbridge_sessions columns:', err.message);
   }
 
-  // 4. Seed SAP Purchase Orders
+  // 4. Seed SAP Purchase Orders only when explicitly opted in
   const [poCount] = await pool.query('SELECT COUNT(*) as count FROM sap_purchase_orders');
-  if (poCount[0].count === 0) {
+  if (process.env.SEED_DEMO_DATA === 'true' && poCount[0].count === 0) {
     console.log('🌱 Seeding SAP Purchase Orders...');
     const pos = [
       {
@@ -222,9 +222,9 @@ export async function runSapMigration() {
     console.log(`✅ Seeded ${pos.length} SAP Purchase Orders successfully!`);
   }
 
-  // 5. Seed initial sample SAP weighbridge sync transactions
+  // 5. Seed initial sample SAP weighbridge sync transactions only when explicitly opted in
   const [syncCount] = await pool.query('SELECT COUNT(*) as count FROM sap_weighbridge_sync');
-  if (syncCount[0].count === 0) {
+  if (process.env.SEED_DEMO_DATA === 'true' && syncCount[0].count === 0) {
     console.log('🌱 Seeding initial SAP sync transactions...');
     const syncs = [
       {

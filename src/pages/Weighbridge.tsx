@@ -2,51 +2,28 @@ import React, { useState, useEffect, useRef, useCallback } from "react";
 import { 
   Camera, 
   RefreshCw, 
-  Maximize2, 
   X, 
   Scale, 
-  ShieldCheck, 
-  CheckCircle2, 
-  Clock, 
   Truck,
   Video,
-  LayoutGrid,
-  Check
+  LayoutGrid
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useWeighbridge } from "@/hooks/useWeighbridge";
 import { useGateCameras, PlantCameraFeed } from "@/hooks/useGateCameras";
 import { useAuth } from "@/contexts/AuthContext";
-import { api } from "@/lib/api";
-import { resolveCameraHlsUrl, resolveCameraStreamPair, attachHlsStream } from "@/lib/cameraStream";
+import { api, getAuthStorage } from "@/lib/api";
+import { resolveCameraStreamPair, attachHlsStream } from "@/lib/cameraStream";
 import { toast } from "sonner";
-
-interface CapturedEvidence {
-  id: string;
-  angle: string;
-  cameraName: string;
-  imageUrl: string;
-  plate: string;
-  weightKg: number;
-  weightMt: string;
-  timestamp: string;
-  filename?: string;
-  targetUser?: string;
-  remoteFtpPath?: string;
-}
 
 interface WeighbridgeCameraCardProps {
   cam: PlantCameraFeed;
   idx: number;
   isVisible: boolean;
   isSingleFocused: boolean;
-  vehicleNumber: string;
   currentWeight: { weight: number; stable: boolean };
-  ftpEvidence: { plate: string; filename: string; imageUrl: string; timestamp: string } | null;
-  onEnlargeImage: (url: string) => void;
   onRegisterCapture: (camId: string, captureFn: () => string) => void;
-  onImageError?: () => void;
 }
 
 // Dedicated Camera Card: isolates video ref & HLS lifecycle from scale weight state ticks
@@ -55,19 +32,11 @@ const WeighbridgeCameraCard = React.memo(({
   idx,
   isVisible,
   isSingleFocused,
-  vehicleNumber,
   currentWeight,
-  ftpEvidence,
-  onEnlargeImage,
   onRegisterCapture,
-  onImageError,
 }: WeighbridgeCameraCardProps) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [isLiveStreamPlaying, setIsLiveStreamPlaying] = useState(false);
-  const animFrameRef = useRef<number | null>(null);
-
-  const showFtpOverlay = Boolean(cam.isANPR && ftpEvidence?.imageUrl);
 
   // HLS attachment: ONLY re-runs if cam.id or cam.hlsUrl changes (NEVER on scale weight updates)
   useEffect(() => {
@@ -77,7 +46,7 @@ const WeighbridgeCameraCard = React.memo(({
     let destroyed = false;
 
     const handlePlaying = () => {
-      if (!destroyed && video.videoWidth > 0 && !video.paused) {
+      if (!destroyed && (video.readyState >= 2 || video.videoWidth > 0) && !video.paused) {
         setIsLiveStreamPlaying(true);
       }
     };
@@ -101,21 +70,23 @@ const WeighbridgeCameraCard = React.memo(({
 
     video.addEventListener('playing', handlePlaying);
     video.addEventListener('loadeddata', handlePlaying);
+    video.addEventListener('canplay', handlePlaying);
     video.addEventListener('timeupdate', handlePlaying);
     video.addEventListener('waiting', handleWaiting);
     video.addEventListener('stalled', handleWaiting);
     video.addEventListener('pause', handleWaiting);
     video.addEventListener('ended', handleWaiting);
-    video.addEventListener('error', () => {
+    const handleVideoError = () => {
       if (!destroyed) setIsLiveStreamPlaying(false);
-    });
+    };
+    video.addEventListener('error', handleVideoError);
 
     const streamPair = resolveCameraStreamPair(cam.hlsUrl || '', cam.id);
     const unmountHls = attachHlsStream({
       video,
       urlOrPair: streamPair,
       onConnected: () => {
-        if (!destroyed && video.videoWidth > 0) {
+        if (!destroyed) {
           setIsLiveStreamPlaying(true);
         }
       },
@@ -123,7 +94,7 @@ const WeighbridgeCameraCard = React.memo(({
         if (!destroyed) setIsLiveStreamPlaying(false);
       },
       autoReconnect: true,
-      timeoutMs: 8000,
+      timeoutMs: 15000,
     });
 
     return () => {
@@ -131,119 +102,21 @@ const WeighbridgeCameraCard = React.memo(({
       clearInterval(stallWatcher);
       video.removeEventListener('playing', handlePlaying);
       video.removeEventListener('loadeddata', handlePlaying);
+      video.removeEventListener('canplay', handlePlaying);
       video.removeEventListener('timeupdate', handlePlaying);
       video.removeEventListener('waiting', handleWaiting);
       video.removeEventListener('stalled', handleWaiting);
       video.removeEventListener('pause', handleWaiting);
       video.removeEventListener('ended', handleWaiting);
+      video.removeEventListener('error', handleVideoError);
       unmountHls();
     };
   }, [cam.id, cam.hlsUrl]);
 
-  // Continuous Canvas Animation (Runs seamlessly whenever live stream is not actively decoding frames)
-  useEffect(() => {
-    if (showFtpOverlay) return;
-
-    const render = () => {
-      const canvas = canvasRef.current;
-      if (canvas) {
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          const w = 640;
-          const h = 360;
-
-          if (cam.isANPR || cam.rawLocation === 'entry') {
-            ctx.fillStyle = '#0f172a';
-            ctx.fillRect(0, 0, w, h);
-            ctx.fillStyle = '#1e293b';
-            ctx.fillRect(0, 240, w, 120);
-            ctx.strokeStyle = '#e2e8f0';
-            ctx.lineWidth = 3;
-            ctx.setLineDash([20, 20]);
-            ctx.beginPath();
-            ctx.moveTo(320, 240);
-            ctx.lineTo(320, 360);
-            ctx.stroke();
-            ctx.setLineDash([]);
-            ctx.fillStyle = '#334155';
-            ctx.fillRect(200, 120, 240, 160);
-            ctx.fillStyle = '#64748b';
-            ctx.fillRect(220, 130, 200, 70);
-            ctx.fillStyle = '#0284c7';
-            ctx.fillRect(230, 140, 180, 50);
-            ctx.fillStyle = '#fef08a';
-            ctx.beginPath();
-            ctx.arc(220, 220, 15, 0, Math.PI * 2);
-            ctx.arc(420, 220, 15, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.fillStyle = '#1e293b';
-            ctx.fillRect(190, 240, 260, 45);
-            ctx.fillStyle = '#f8fafc';
-            ctx.fillRect(260, 250, 120, 26);
-            ctx.fillStyle = '#0f172a';
-            ctx.font = 'bold 13px monospace';
-            ctx.fillText(vehicleNumber || 'TN88F4089', 266, 268);
-            ctx.strokeStyle = '#22c55e';
-            ctx.lineWidth = 2;
-            ctx.strokeRect(256, 246, 128, 34);
-            ctx.fillStyle = '#ffffff';
-            ctx.font = '11px sans-serif';
-            ctx.fillText(`CAM 0${idx + 1} • ${cam.name} • ${cam.ipAddress || ''}`, 10, 20);
-            ctx.fillStyle = '#22c55e';
-            ctx.fillText(`[OCR 99.2%] PLATE: ${vehicleNumber || 'TN88F4089'}`, 10, 36);
-          } else {
-            // Weighbridge & Scale Platform Visual
-            ctx.fillStyle = '#0b1120';
-            ctx.fillRect(0, 0, w, h);
-            // Batching silo structures
-            ctx.fillStyle = '#1e293b';
-            ctx.fillRect(60, 30, 50, 130);
-            ctx.fillRect(125, 20, 50, 140);
-            ctx.fillRect(190, 40, 45, 120);
-            // Perspective platform
-            ctx.fillStyle = '#262d3d';
-            ctx.beginPath();
-            ctx.moveTo(180, 160);
-            ctx.lineTo(460, 160);
-            ctx.lineTo(600, 350);
-            ctx.lineTo(40, 350);
-            ctx.closePath();
-            ctx.fill();
-            // Hazard striping
-            ctx.fillStyle = '#eab308';
-            ctx.fillRect(40, 335, 560, 12);
-            ctx.fillStyle = '#000000';
-            for (let i = 50; i < 600; i += 40) {
-              ctx.fillRect(i, 335, 18, 12);
-            }
-            // Scale deck
-            ctx.fillStyle = '#475569';
-            ctx.fillRect(220, 170, 200, 90);
-            ctx.fillStyle = '#94a3b8';
-            ctx.beginPath();
-            ctx.ellipse(330, 210, 75, 32, 0, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.fillStyle = '#ffffff';
-            ctx.font = '11px sans-serif';
-            ctx.fillText(`CAM 0${idx + 1} • ${cam.name} • ${cam.ipAddress || ''}`, 10, 20);
-            ctx.fillStyle = '#10b981';
-            ctx.fillText(`SCALE: ${(currentWeight.weight / 1000).toFixed(2)} MT • ${currentWeight.stable ? 'STABLE' : 'MOTION'}`, 10, 36);
-          }
-        }
-      }
-      animFrameRef.current = requestAnimationFrame(render);
-    };
-
-    animFrameRef.current = requestAnimationFrame(render);
-    return () => {
-      if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
-    };
-  }, [cam, idx, vehicleNumber, currentWeight, showFtpOverlay]);
-
-  // Register frame capture callback
+  // Register frame capture callback from live <video>
   useEffect(() => {
     onRegisterCapture(cam.id, () => {
-      if (isLiveStreamPlaying && videoRef.current && videoRef.current.videoWidth > 0) {
+      if (videoRef.current && videoRef.current.readyState >= 2 && videoRef.current.videoWidth > 0) {
         try {
           const c = document.createElement('canvas');
           c.width = 640;
@@ -255,29 +128,14 @@ const WeighbridgeCameraCard = React.memo(({
           }
         } catch (e) {}
       }
-      if (canvasRef.current) {
-        try {
-          return canvasRef.current.toDataURL('image/jpeg', 0.85);
-        } catch (e) {}
-      }
-      if (showFtpOverlay && ftpEvidence?.imageUrl) {
-        return ftpEvidence.imageUrl;
-      }
       return '';
     });
-  }, [cam.id, isLiveStreamPlaying, showFtpOverlay, ftpEvidence, onRegisterCapture]);
+  }, [cam.id, onRegisterCapture]);
 
-  const badgeText = showFtpOverlay
-    ? 'FTP SNAPSHOT CAPTURED'
-    : isLiveStreamPlaying
-    ? 'LIVE IP CAMERA'
-    : cam.isANPR
-    ? 'FTP AUTO-ANPR'
-    : 'AUTO LIVE DETECT';
-
-  const badgeClass = showFtpOverlay || isLiveStreamPlaying
+  const badgeText = isLiveStreamPlaying ? 'LIVE IP CAMERA' : 'CONNECTING...';
+  const badgeClass = isLiveStreamPlaying
     ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
-    : 'bg-blue-50 text-blue-700 border-blue-300';
+    : 'bg-amber-50 text-amber-700 border-amber-300';
 
   return (
     <div
@@ -298,7 +156,7 @@ const WeighbridgeCameraCard = React.memo(({
         >
           <span
             className={`h-1.5 w-1.5 rounded-full ${
-              isLiveStreamPlaying ? 'bg-emerald-600 animate-ping' : 'bg-blue-600 animate-pulse'
+              isLiveStreamPlaying ? 'bg-emerald-600 animate-ping' : 'bg-amber-500 animate-pulse'
             }`}
           />
           <span>{badgeText}</span>
@@ -306,76 +164,51 @@ const WeighbridgeCameraCard = React.memo(({
       </div>
 
       <div className="relative rounded overflow-hidden border border-[#bca182] bg-slate-950 aspect-video shadow-inner group">
-        {showFtpOverlay && ftpEvidence ? (
-          <>
-            <img
-              src={ftpEvidence.imageUrl}
-              alt={cam.name}
-              className="w-full h-full object-cover"
-              onError={onImageError}
-            />
-            <div className="absolute top-1.5 left-1.5 bg-black/75 backdrop-blur-xs px-2 py-0.5 rounded text-[10px] text-emerald-400 font-mono font-bold flex items-center gap-1">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-ping" />
-              <span>{cam.name} • CAPTURED</span>
-            </div>
-            <div className="absolute bottom-1.5 left-1.5 right-1.5 bg-black/80 backdrop-blur-xs px-2 py-1 rounded text-[10px] text-white flex justify-between items-center">
-              <span className="font-mono text-emerald-400 font-bold text-xs tracking-wider">
-                {vehicleNumber || ftpEvidence.plate}
-              </span>
-              <button
-                type="button"
-                onClick={() => onEnlargeImage(ftpEvidence.imageUrl)}
-                className="text-[10px] text-amber-300 hover:text-amber-100 flex items-center gap-1 font-semibold cursor-pointer"
-              >
-                <Maximize2 className="h-3 w-3" />
-                <span>Enlarge</span>
-              </button>
-            </div>
-          </>
-        ) : (
-          <>
-            <video
-              ref={videoRef}
-              playsInline
-              muted
-              autoPlay
-              className={`w-full h-full object-cover ${isLiveStreamPlaying ? 'block' : 'hidden'}`}
-            />
-            <canvas
-              ref={canvasRef}
-              width={640}
-              height={360}
-              className={`w-full h-full object-cover ${isLiveStreamPlaying ? 'hidden' : 'block'}`}
-            />
-            <div className="absolute bottom-1.5 left-1.5 right-1.5 bg-black/75 backdrop-blur-xs px-2 py-1 rounded text-[10px] text-white flex justify-between items-center">
-              {cam.isANPR ? (
-                <>
-                  <span className="font-mono text-emerald-400 font-bold">
-                    {vehicleNumber || (isLiveStreamPlaying ? 'LIVE RTSP STREAM' : 'SEARCHING FTP...')}
-                  </span>
-                  <span className="text-slate-300 font-mono">
-                    {isLiveStreamPlaying ? 'LIVE • RTSP' : cam.location}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <span className="font-mono text-amber-300 font-bold">
-                    {cam.location} • {(currentWeight.weight / 1000).toFixed(2)} MT
-                  </span>
-                  <span
-                    className={`font-mono text-[10px] font-bold ${
-                      currentWeight.stable ? 'text-emerald-400' : 'text-amber-400 animate-pulse'
-                    }`}
-                  >
-                    {currentWeight.stable
-                      ? `${currentWeight.weight.toLocaleString()} KG (STABLE)`
-                      : `${currentWeight.weight.toLocaleString()} KG (MOTION)`}
-                  </span>
-                </>
-              )}
-            </div>
-          </>
+        <video
+          ref={videoRef}
+          playsInline
+          muted
+          autoPlay
+          className="w-full h-full object-cover block"
+        />
+
+        {!isLiveStreamPlaying && (
+          <div className="absolute inset-0 bg-slate-950/90 flex flex-col items-center justify-center text-slate-200 p-4 text-center">
+            <Video className="h-8 w-8 text-[#F28C00] animate-pulse mb-2" />
+            <p className="text-xs font-semibold">Connecting Live Camera Stream...</p>
+            <p className="text-[11px] text-slate-400 font-mono mt-0.5">
+              {cam.name} • {cam.ipAddress || cam.ip_address}
+            </p>
+          </div>
         )}
+
+        <div className="absolute bottom-1.5 left-1.5 right-1.5 bg-black/75 backdrop-blur-xs px-2 py-1 rounded text-[10px] text-white flex justify-between items-center">
+          {cam.isANPR ? (
+            <>
+              <span className="font-mono text-emerald-400 font-bold">
+                {cam.location}
+              </span>
+              <span className="text-slate-300 font-mono">
+                {isLiveStreamPlaying ? 'LIVE • RTSP' : 'CONNECTING'}
+              </span>
+            </>
+          ) : (
+            <>
+              <span className="font-mono text-amber-300 font-bold">
+                {cam.location} • {(currentWeight.weight / 1000).toFixed(2)} MT
+              </span>
+              <span
+                className={`font-mono text-[10px] font-bold ${
+                  currentWeight.stable ? 'text-emerald-400' : 'text-amber-400 animate-pulse'
+                }`}
+              >
+                {currentWeight.stable
+                  ? `${currentWeight.weight.toLocaleString()} KG (STABLE)`
+                  : `${currentWeight.weight.toLocaleString()} KG (MOTION)`}
+              </span>
+            </>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -387,22 +220,29 @@ const Weighbridge = () => {
   const { activePlant } = useAuth();
 
   const [vehicleNumber, setVehicleNumber] = useState<string>("");
-  const [driverName, setDriverName] = useState<string>("Ramesh Kulkarni");
   const [isCheckingFtp, setIsCheckingFtp] = useState(false);
   const [isCapturing, setIsCapturing] = useState(false);
   const [previewImage, setPreviewImage] = useState<string | null>(null);
-  const [capturedEvidenceList, setCapturedEvidenceList] = useState<CapturedEvidence[]>([]);
+  const [autoDetectedState, setAutoDetectedState] = useState<{
+    suggestedDirection: 'in' | 'out';
+    reason: string;
+    plantName?: string;
+  } | null>(null);
+  const [selectedDirection, setSelectedDirection] = useState<'in' | 'out'>('in');
+  const [directionOverridden, setDirectionOverridden] = useState(false);
 
   // Selected camera view: 'all' | <device_id>
   const [selectedCamera, setSelectedCamera] = useState<string>('all');
 
-  // FTP Evidence state for ANPR camera
+  // FTP Evidence state for latest Entry Gate snapshot
   const [ftpEvidence, setFtpEvidence] = useState<{
     plate: string;
     filename: string;
     imageUrl: string;
     timestamp: string;
+    remotePath?: string;
   } | null>(null);
+  const lastAutoPlateRef = useRef<string>("");
 
   // Registry of frame capture callbacks from camera cards
   const captureMapRef = useRef<Record<string, () => string>>({});
@@ -426,20 +266,24 @@ const Weighbridge = () => {
     if (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('data:')) {
       return url;
     }
-    const backendBase = (import.meta.env.VITE_API_URL || (import.meta.env.DEV ? 'http://localhost:3001/api' : '/api')).replace(/\/api$/, '');
-    return `${backendBase}${url.startsWith('/') ? '' : '/'}${url}`;
+    const backendBase = (import.meta.env.VITE_API_URL || '/api').replace(/\/api$/, '');
+    const full = `${backendBase}${url.startsWith('/') ? '' : '/'}${url}`;
+    const token = getAuthStorage()?.getItem('rmc_auth_token');
+    if (token && full.includes('/api/') && !full.includes('token=')) {
+      return `${full}${full.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`;
+    }
+    return full;
   };
 
-  // Button 1: Get Vehicle Number (strictly scoped to active plant's 2-level FTP folders)
+  // Retrieve latest vehicle image & plate strictly from active plant's Entry Gate FTP folder
   const handleGetVehicleNumber = useCallback(async (isManual = true) => {
     if (!camerasInitialized) return;
 
     try {
       if (isManual) setIsCheckingFtp(true);
-      const scopedCameraId = selectedCamera !== 'all' ? selectedCamera : undefined;
       const res = await api.getLatestFtpPlate({
         plantId: effectivePlantId,
-        cameraId: scopedCameraId,
+        gateType: 'entry',
       });
 
       if (res && res.success && res.filename) {
@@ -456,11 +300,16 @@ const Weighbridge = () => {
           filename: res.filename,
           imageUrl: fullImg || res.imageUrl || '',
           timestamp: timeStr,
+          remotePath: storedPath,
         };
 
         setFtpEvidence(newEvidence);
         if (res.plate) {
+          lastAutoPlateRef.current = res.plate;
           setVehicleNumber(res.plate);
+        } else if (isNewMatch && lastAutoPlateRef.current) {
+          setVehicleNumber((prev) => (prev === lastAutoPlateRef.current ? '' : prev));
+          lastAutoPlateRef.current = '';
         }
 
         // Show the alert ONLY ONCE after matching this vehicle/evidence
@@ -469,15 +318,18 @@ const Weighbridge = () => {
           toast.success(
             res.plate
               ? `Vehicle Number Retrieved: ${res.plate}`
-              : `Latest FTP Evidence Retrieved`,
+              : `Latest Entry Gate FTP Photo Loaded`,
             {
               description: `Stored in ${storedPath}`,
               duration: 3500,
             }
           );
         }
-      } else if (isManual) {
-        toast.info("No incoming vehicle images found in this plant's FTP folders yet.");
+      } else {
+        setFtpEvidence(null);
+        if (isManual) {
+          toast.info("No incoming vehicle images found in this plant's Entry Gate FTP folder yet.");
+        }
       }
     } catch (err: any) {
       if (isManual) {
@@ -486,9 +338,32 @@ const Weighbridge = () => {
     } finally {
       if (isManual) setIsCheckingFtp(false);
     }
-  }, [camerasInitialized, effectivePlantId, selectedCamera]);
+  }, [camerasInitialized, effectivePlantId]);
 
-  // Button 2: Capture Vehicles (captures photos from ONLY this plant's assigned cameras and uploads to FTP)
+  // Auto-detect suggested IN or OUT state whenever vehicle plate or plant changes
+  useEffect(() => {
+    setDirectionOverridden(false);
+    const cleanPlate = vehicleNumber.trim().toUpperCase();
+    const timer = setTimeout(() => {
+      api.getVehicleGateState({
+        plantId: effectivePlantId !== 'all' ? effectivePlantId : cameras[0]?.plantId,
+        vehicleRegNo: cleanPlate,
+        latestGateType: cameras.find((c) => c.id === selectedCamera)?.rawLocation || '',
+      })
+        .then((res) => {
+          setAutoDetectedState({
+            suggestedDirection: res.suggestedDirection,
+            reason: res.reason,
+            plantName: res.plantName,
+          });
+          setSelectedDirection(res.suggestedDirection);
+        })
+        .catch(() => {});
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [vehicleNumber, effectivePlantId, cameras, selectedCamera]);
+
+  // Capture Vehicles: stores Entry Gate & Exit Gate photos directly in respective Plant FTP folders & logs IN/OUT
   const handleCaptureVehicles = async () => {
     if (cameras.length === 0) {
       toast.error("No cameras assigned to this plant", {
@@ -501,11 +376,7 @@ const Weighbridge = () => {
     const now = new Date();
     const pad = (n: number) => String(n).padStart(2, '0');
     const timestamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-    const timestampStr = now.toLocaleTimeString();
-    const weightMtStr = (currentWeight.weight / 1000).toFixed(2);
-    const currentPlate = vehicleNumber.trim() || "UNVERIFIED";
-    const newItems: CapturedEvidence[] = [];
-    const uploadPromises: Promise<any>[] = [];
+    const currentPlate = vehicleNumber.trim().toUpperCase() || ftpEvidence?.plate?.trim().toUpperCase() || "UNVERIFIED";
 
     const angleForCamera = (cam: PlantCameraFeed, idx: number) => {
       if (cam.isANPR || cam.rawLocation === 'entry') return 'front';
@@ -513,70 +384,166 @@ const Weighbridge = () => {
       return idx === 0 ? 'front' : idx === 1 ? 'back' : 'top';
     };
 
+    const fetchServerSnapshot = async (camId: string): Promise<string> => {
+      try {
+        const snapUrl = resolveImageUrl(`/api/cameras/${encodeURIComponent(camId)}/snapshot?fresh=1`);
+        if (!snapUrl) return "";
+        const resp = await fetch(snapUrl);
+        if (!resp.ok) return "";
+        const blob = await resp.blob();
+        return await new Promise<string>((resolve) => {
+          const reader = new FileReader();
+          reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : "");
+          reader.onerror = () => resolve("");
+          reader.readAsDataURL(blob);
+        });
+      } catch {
+        return "";
+      }
+    };
+
     try {
-      const capturedFilenames: string[] = [];
+      const uploadMetaQueue: Array<{
+        cameraId: string;
+        cameraName: string;
+        plantId?: string;
+        gateType: string;
+        angle: string;
+        filename: string;
+      }> = [];
 
-      cameras.forEach((cam, idx) => {
-        const angle = angleForCamera(cam, idx);
-        const labelPrefix = angle === 'front' ? 'Front' : angle === 'back' ? 'Back' : 'Top';
-        const filename = `${labelPrefix}_${cam.id}_${timestamp}.jpg`;
-        const getImg = captureMapRef.current[cam.id];
-        let imgData = getImg ? getImg() : "";
-        if (!imgData && cam.isANPR && ftpEvidence?.imageUrl) {
-          imgData = ftpEvidence.imageUrl;
-        }
+      const frameResults = await Promise.all(
+        cameras.map(async (cam, idx) => {
+          const angle = angleForCamera(cam, idx);
+          const labelPrefix = angle === 'front' ? 'Front' : angle === 'back' ? 'Back' : 'Top';
+          const gateTag = (cam.rawLocation || cam.location || 'entry').toLowerCase().includes('exit') || (cam.rawLocation || '').toLowerCase() === 'weighbridge'
+            ? 'ExitGate'
+            : 'EntryGate';
+          const filePrefix = currentPlate === 'UNVERIFIED' ? 'CAPTURE' : currentPlate;
+          const filename = `${filePrefix}_${gateTag}_${labelPrefix}_${cam.id}_${timestamp}.jpg`;
+          const getImg = captureMapRef.current[cam.id];
+          let imgData = getImg ? getImg() : "";
+          if (!imgData) {
+            imgData = await fetchServerSnapshot(cam.id);
+          }
+          if (!imgData && cam.isANPR && ftpEvidence?.imageUrl) {
+            imgData = ftpEvidence.imageUrl;
+          }
+          return { cam, angle, filename, imgData };
+        })
+      );
 
-        if (imgData) {
-          capturedFilenames.push(filename);
-          newItems.push({
-            id: `cap-${Date.now()}-${idx}`,
-            angle,
-            cameraName: cam.name,
-            imageUrl: imgData,
-            plate: currentPlate,
-            weightKg: currentWeight.weight,
-            weightMt: weightMtStr,
-            timestamp: timestampStr,
-            filename,
-            targetUser: 'sarath',
-            remoteFtpPath: `/${filename}`,
-          });
-
-          uploadPromises.push(
-            api.uploadToFtp({
-              image: imgData,
-              filename,
-              targetUser: 'sarath',
-              vehicleRegNo: currentPlate,
-              angle,
-              weight: currentWeight.weight,
-              cameraId: cam.id,
-              plantId: cam.plantId,
-              cameraName: cam.name,
-              cameraIp: cam.ipAddress || cam.ip_address || '192.168.0.100',
-              gateType: cam.rawLocation || cam.location,
-            }).catch(err => {
-              console.warn(`${cam.name} FTP upload warning:`, err);
-              return null;
-            })
-          );
-        }
-      });
+      const uploadPromises: Promise<any>[] = [];
+      for (const item of frameResults) {
+        if (!item.imgData) continue;
+        const gateLocation = item.cam.rawLocation || item.cam.location || 'entry';
+        uploadMetaQueue.push({
+          cameraId: item.cam.id,
+          cameraName: item.cam.name,
+          plantId: item.cam.plantId,
+          gateType: gateLocation,
+          angle: item.angle,
+          filename: item.filename,
+        });
+        uploadPromises.push(
+          api.uploadToFtp({
+            image: item.imgData,
+            filename: item.filename,
+            targetUser: 'demo',
+            vehicleRegNo: currentPlate,
+            angle: item.angle,
+            weight: currentWeight.weight,
+            cameraId: item.cam.id,
+            plantId: item.cam.plantId,
+            cameraName: item.cam.name,
+            cameraIp: item.cam.ipAddress || item.cam.ip_address || '192.168.0.100',
+            gateType: gateLocation,
+          }).catch(err => {
+            console.warn(`${item.cam.name} FTP upload warning:`, err);
+            return null;
+          })
+        );
+      }
 
       const uploadResults = await Promise.allSettled(uploadPromises);
       let uploadedCount = 0;
+      const uploadedRecords: Array<{
+        cameraId?: string;
+        cameraName?: string;
+        plantId?: string;
+        gateType?: string;
+        angle?: string;
+        filename?: string;
+        remotePath?: string;
+        ftpUrl?: string;
+        httpProxyUrl?: string;
+      }> = [];
+
       uploadResults.forEach((res, idx) => {
-        if (res.status === 'fulfilled' && res.value?.remotePath && newItems[idx]) {
-          newItems[idx].remoteFtpPath = res.value.remotePath;
+        if (res.status === 'fulfilled' && res.value?.remotePath) {
           uploadedCount++;
+          uploadedRecords.push({
+            cameraId: uploadMetaQueue[idx]?.cameraId,
+            cameraName: uploadMetaQueue[idx]?.cameraName,
+            plantId: uploadMetaQueue[idx]?.plantId,
+            gateType: uploadMetaQueue[idx]?.gateType,
+            angle: uploadMetaQueue[idx]?.angle,
+            filename: res.value.filename || uploadMetaQueue[idx]?.filename,
+            remotePath: res.value.remotePath,
+            ftpUrl: res.value.ftpUrl,
+            httpProxyUrl: res.value.httpProxyUrl,
+          });
         }
       });
-      setCapturedEvidenceList(prev => [...newItems, ...prev]);
 
       if (uploadedCount > 0) {
-        toast.success(`Captured & Uploaded ${uploadedCount} Photo(s) to FTP!`, {
-          description: `Files: ${capturedFilenames.join(', ')}`,
-          duration: 5500,
+        const targetPlantId = effectivePlantId !== 'all' ? effectivePlantId : uploadedRecords[0]?.plantId;
+        let detectedDir: 'in' | 'out' = autoDetectedState?.suggestedDirection || 'in';
+        let resolvedPlantName = activePlant?.id !== 'all' ? activePlant?.name : autoDetectedState?.plantName;
+
+        try {
+          const stateRes = await api.getVehicleGateState({
+            plantId: targetPlantId,
+            vehicleRegNo: currentPlate,
+            latestGateType: uploadedRecords[0]?.gateType || '',
+          });
+          detectedDir = stateRes.suggestedDirection;
+          resolvedPlantName = stateRes.plantName || resolvedPlantName;
+        } catch {
+          // keep fallback auto-detection
+        }
+
+        const finalDirection: 'in' | 'out' = directionOverridden ? selectedDirection : detectedDir;
+        try {
+          const eventRes = await api.recordWeighbridgeCaptureEvent({
+            plantId: targetPlantId,
+            plantName: resolvedPlantName,
+            vehicleRegNo: currentPlate,
+            direction: finalDirection,
+            weightKg: currentWeight.weight || null,
+            capturedPhotos: uploadedRecords,
+          });
+          setDirectionOverridden(false);
+          if (eventRes?.success) {
+            api.getVehicleGateState({
+              plantId: targetPlantId,
+              vehicleRegNo: currentPlate,
+            }).then((res) => {
+              setAutoDetectedState({
+                suggestedDirection: res.suggestedDirection,
+                reason: res.reason,
+                plantName: res.plantName,
+              });
+              setSelectedDirection(res.suggestedDirection);
+            }).catch(() => {});
+          }
+        } catch (evErr: any) {
+          console.warn('Movement log notice:', evErr?.message);
+        }
+
+        toast.success(`Stored ${uploadedCount} Photo(s) in Plant FTP`, {
+          description: 'Photos saved to their respective plant gate folders.',
+          duration: 3000,
         });
       } else {
         toast.error("FTP Upload Failed: Could not store captured image(s) in plant FTP folder.");
@@ -599,7 +566,8 @@ const Weighbridge = () => {
 
   const handleImageError = () => {
     if (ftpEvidence && ftpEvidence.imageUrl.startsWith('/api')) {
-      const fallbackUrl = `http://localhost:3001${ftpEvidence.imageUrl}`;
+      const apiBase = (import.meta.env.VITE_API_URL || 'http://localhost:3002/api').replace(/\/api$/, '');
+      const fallbackUrl = `${apiBase}${ftpEvidence.imageUrl}`;
       if (ftpEvidence.imageUrl !== fallbackUrl) {
         setFtpEvidence(prev => prev ? { ...prev, imageUrl: fallbackUrl } : null);
       }
@@ -631,8 +599,8 @@ const Weighbridge = () => {
                 onClick={() => setSelectedCamera('all')}
                 className={`h-8 text-xs font-semibold cursor-pointer shadow-xs ${
                   selectedCamera === 'all'
-                    ? 'bg-slate-900 text-amber-300 hover:bg-slate-800'
-                    : 'bg-white text-slate-700 border-[#c8aa86] hover:bg-slate-100'
+                    ? 'bg-[#263746] text-white hover:bg-[#1E2C38]'
+                    : 'bg-white text-[#263746] border-[#E2E8F0] hover:bg-[#F3F5F7]'
                 }`}
               >
                 <LayoutGrid className="h-3.5 w-3.5 mr-1.5" />
@@ -649,8 +617,8 @@ const Weighbridge = () => {
                 onClick={() => setSelectedCamera(cam.id)}
                 className={`h-8 text-xs font-semibold cursor-pointer shadow-xs ${
                   selectedCamera === cam.id
-                    ? 'bg-slate-900 text-amber-300 hover:bg-slate-800'
-                    : 'bg-white text-slate-700 border-[#c8aa86] hover:bg-slate-100'
+                    ? 'bg-[#263746] text-white hover:bg-[#1E2C38]'
+                    : 'bg-white text-[#263746] border-[#E2E8F0] hover:bg-[#F3F5F7]'
                 }`}
               >
                 {cam.isANPR ? (
@@ -696,12 +664,8 @@ const Weighbridge = () => {
                 idx={idx}
                 isVisible={selectedCamera === 'all' || selectedCamera === cam.id}
                 isSingleFocused={selectedCamera === cam.id || cameras.length === 1}
-                vehicleNumber={vehicleNumber}
                 currentWeight={currentWeight}
-                ftpEvidence={ftpEvidence}
-                onEnlargeImage={(url) => setPreviewImage(url)}
                 onRegisterCapture={registerCapture}
-                onImageError={handleImageError}
               />
             ))}
           </div>
@@ -709,105 +673,110 @@ const Weighbridge = () => {
 
         {/* ===================== ACTION BUTTONS: MOVED BELOW CAMERA LIST IN BIGGER SIZE ===================== */}
         <div className="pt-2">
-          <div className="bg-white/95 p-4 sm:p-5 rounded-lg border border-[#c8aa86] shadow-sm flex flex-col md:flex-row items-stretch md:items-center justify-between gap-4">
-            {/* Active Vehicle Status */}
-            <div className="flex items-center gap-3">
-              <div className="h-11 w-11 rounded-lg bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-700 shrink-0">
-                <Truck className="h-6 w-6" />
-              </div>
-              <div>
-                <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-                  Active Vehicle Identification
-                </span>
-                <span className="font-mono text-xl sm:text-2xl font-black text-slate-900 tracking-wider">
-                  {vehicleNumber || 'TN88F4089'}
-                </span>
+          <div className="bg-white/95 p-4 sm:p-5 rounded-lg border border-[#c8aa86] shadow-sm flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-4">
+            {/* Recent Entry Gate FTP Snapshot + Active Vehicle Registration Number */}
+            <div className="flex flex-wrap items-center gap-3.5">
+              {ftpEvidence?.imageUrl ? (
+                <div
+                  onClick={() => setPreviewImage(ftpEvidence.imageUrl)}
+                  title="Click to enlarge latest Entry Gate FTP photo"
+                  className="relative w-32 sm:w-40 aspect-video rounded-md overflow-hidden border border-[#bca182] bg-slate-900 shadow-xs cursor-pointer group shrink-0"
+                >
+                  <img
+                    src={ftpEvidence.imageUrl}
+                    alt={ftpEvidence.plate || 'Recent Entry Gate Vehicle'}
+                    className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                    onError={handleImageError}
+                  />
+                  <div className="absolute bottom-0 inset-x-0 bg-black/75 px-1.5 py-0.5 flex items-center justify-between text-[9px] text-white font-mono">
+                    <span className="text-emerald-400 font-bold truncate">
+                      {ftpEvidence.plate || 'ENTRY FTP'}
+                    </span>
+                    <span className="text-slate-300 shrink-0">{ftpEvidence.timestamp}</span>
+                  </div>
+                </div>
+              ) : (
+                <div className="h-11 w-11 rounded-lg bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-700 shrink-0">
+                  <Truck className="h-6 w-6" />
+                </div>
+              )}
+
+              <div className="space-y-1">
+                <label htmlFor="wb-vehicle-plate" className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
+                  Vehicle Number (Entry Gate FTP)
+                </label>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <input
+                    id="wb-vehicle-plate"
+                    type="text"
+                    value={vehicleNumber}
+                    onChange={(e) => setVehicleNumber(e.target.value.toUpperCase())}
+                    placeholder="Awaiting Entry Plate"
+                    className="font-mono text-base sm:text-lg font-bold text-slate-900 tracking-wider uppercase bg-[#F3F5F7] border border-[#E2E8F0] focus:border-[#F28C00] focus:outline-none rounded-md px-3 py-1.5 w-44"
+                  />
+                </div>
               </div>
             </div>
 
-            {/* Action Buttons */}
-            <div className="flex items-center gap-3 shrink-0">
-              {/* Button: Capture Vehicle View (Uploads all images into FTP location) */}
+            {/* Auto-Detected Status + Editable IN / OUT Toggle & Capture Vehicle View Button */}
+            <div className="flex flex-wrap items-center gap-3 shrink-0">
+              <div
+                className="flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-lg border border-[#E2E8F0] bg-[#F3F5F7] text-xs"
+                title={autoDetectedState?.reason || 'Auto-detected direction; click IN or OUT to edit before capture'}
+              >
+                <span className="text-[#64748B] font-medium">
+                  Auto-Detected:{' '}
+                  <strong className="text-[#263746]">
+                    {autoDetectedState?.suggestedDirection === 'out' ? 'OUT' : 'IN'}
+                  </strong>
+                </span>
+                <div className="flex items-center rounded-md bg-white border border-[#E2E8F0] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedDirection('in');
+                      setDirectionOverridden(true);
+                    }}
+                    className={`px-2.5 py-1 rounded font-bold text-xs transition-colors cursor-pointer ${
+                      selectedDirection === 'in'
+                        ? 'bg-[#263746] text-white shadow-xs'
+                        : 'text-[#64748B] hover:text-[#263746]'
+                    }`}
+                  >
+                    IN
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedDirection('out');
+                      setDirectionOverridden(true);
+                    }}
+                    className={`px-2.5 py-1 rounded font-bold text-xs transition-colors cursor-pointer ${
+                      selectedDirection === 'out'
+                        ? 'bg-[#F28C00] text-white shadow-xs'
+                        : 'text-[#64748B] hover:text-[#263746]'
+                    }`}
+                  >
+                    OUT
+                  </button>
+                </div>
+              </div>
+
+              {/* Button: Capture Vehicle View (Uploads Entry & Exit Gate photos into respective Plant FTP folders, then prompts Confirm IN / OUT) */}
               <Button
                 type="button"
                 size="lg"
                 onClick={handleCaptureVehicles}
                 disabled={isCapturing || cameras.length === 0}
-                className="h-12 sm:h-14 px-6 text-sm sm:text-base font-bold bg-slate-950 hover:bg-slate-900 text-amber-300 border-2 border-amber-400/50 shadow-md hover:shadow-lg transition-all flex items-center justify-center gap-2.5 cursor-pointer rounded-lg active:scale-98"
-                title="Capture photos from this plant's cameras and upload into FTP location for user Sarath"
+                className="h-12 sm:h-13 px-6 text-sm sm:text-base font-bold bg-[#F28C00] hover:bg-[#D97C00] text-white shadow-md hover:shadow-lg transition-all flex items-center justify-center gap-2.5 cursor-pointer rounded-lg active:scale-98"
+                title="Capture Entry Gate & Exit Gate camera photos to Plant FTP and confirm Vehicle IN or OUT"
               >
-                <Camera className={`h-5 w-5 text-amber-400 ${isCapturing ? 'animate-pulse' : ''}`} />
-                <span>{isCapturing ? 'Uploading to FTP...' : 'Capture Vehicle View'}</span>
+                <Camera className={`h-5 w-5 text-white ${isCapturing ? 'animate-pulse' : ''}`} />
+                <span>{isCapturing ? 'Storing in Plant FTP...' : 'Capture Vehicle View'}</span>
               </Button>
             </div>
           </div>
         </div>
-
-        {/* Captured Vehicle Evidence Gallery (Shows upon clicking Capture Vehicle View) */}
-        {capturedEvidenceList.length > 0 && (
-          <div className="border-t border-[#d6c4ae] pt-4 space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 text-xs font-bold text-slate-800">
-                <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-                <span>Captured Vehicle Views & Uploaded to Sarath's FTP ({capturedEvidenceList.length} photos)</span>
-              </div>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => setCapturedEvidenceList([])}
-                className="h-7 text-xs text-slate-500 hover:text-slate-800"
-              >
-                Clear Gallery
-              </Button>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3.5">
-              {capturedEvidenceList.map((item) => (
-                <div 
-                  key={item.id} 
-                  className="bg-white rounded border border-[#c8aa86] overflow-hidden shadow-xs hover:shadow-md transition-shadow"
-                >
-                  <div className="relative aspect-video bg-slate-900 group">
-                    <img 
-                      src={item.imageUrl} 
-                      alt={item.cameraName} 
-                      className="w-full h-full object-cover"
-                    />
-                    <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
-                      <button
-                        type="button"
-                        onClick={() => setPreviewImage(item.imageUrl)}
-                        className="bg-black/80 text-white text-xs font-semibold px-3 py-1.5 rounded flex items-center gap-1.5 hover:bg-black cursor-pointer shadow"
-                      >
-                        <Maximize2 className="h-3.5 w-3.5 text-amber-300" />
-                        <span>View Large</span>
-                      </button>
-                    </div>
-                    <Badge className="absolute top-1.5 left-1.5 text-[9px] bg-slate-900/85 text-amber-300 border-none px-1.5 py-0 flex items-center gap-1 font-mono">
-                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                      <span>{item.angle.toUpperCase()} • FTP (sarath)</span>
-                    </Badge>
-                  </div>
-                  <div className="p-2.5 text-[11px] space-y-1.5">
-                    {item.filename && (
-                      <div className="font-mono text-[10px] text-emerald-800 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200/60 truncate font-semibold" title={item.filename}>
-                        📁 {item.filename}
-                      </div>
-                    )}
-                    <div className="font-mono font-bold text-slate-900 flex justify-between">
-                      <span>{item.plate}</span>
-                      <span className="text-emerald-700 font-semibold">{item.weightMt} MT</span>
-                    </div>
-                    <div className="text-[10px] text-slate-500 flex justify-between">
-                      <span className="truncate max-w-[130px]">{item.cameraName}</span>
-                      <span>{item.timestamp}</span>
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
       </div>
 
       {/* Lightbox / Large Preview Modal */}

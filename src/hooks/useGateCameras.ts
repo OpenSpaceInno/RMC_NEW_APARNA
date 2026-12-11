@@ -11,8 +11,8 @@ export interface PlantCameraFeed extends CameraFeed {
 }
 
 export function useGateCameras() {
-  const { user, activePlant, isSuperAdmin } = useAuth();
-  const effectivePlantId = isSuperAdmin
+  const { user, activePlant, hasAllPlantsAccess } = useAuth();
+  const effectivePlantId = hasAllPlantsAccess
     ? (activePlant?.id || 'all')
     : (user?.plantId && user.plantId !== 'all' ? user.plantId : (activePlant?.id || 'PL01'));
 
@@ -146,7 +146,15 @@ export function useGateCameras() {
       initializeGateCameras();
     };
     window.addEventListener('rmc-camera-updated', handleCameraUpdated);
-    return () => window.removeEventListener('rmc-camera-updated', handleCameraUpdated);
+    let ch: BroadcastChannel | null = null;
+    try {
+      ch = new BroadcastChannel('rmc_camera_sync');
+      ch.onmessage = () => initializeGateCameras();
+    } catch {}
+    return () => {
+      window.removeEventListener('rmc-camera-updated', handleCameraUpdated);
+      try { ch?.close(); } catch {}
+    };
   }, [initializeGateCameras]);
 
   return { cameras, initialized, effectivePlantId, refreshCameras: initializeGateCameras };

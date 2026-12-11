@@ -90,9 +90,9 @@ export async function runProductionSapMigration() {
     `);
     console.log('✅ Created table: sap_sync_queue');
 
-    // 4. Seed initial default connection configuration if not present
+    // 4. Seed initial default connection configuration only when explicitly opted in
     const [cfgRows] = await pool.query('SELECT COUNT(*) as count FROM sap_connection_config');
-    if (cfgRows[0].count === 0) {
+    if (process.env.SEED_DEMO_DATA === 'true' && cfgRows[0].count === 0) {
       await pool.query(`
         INSERT INTO sap_connection_config (
           id, connection_type, system_id, system_name, host, port, client, sysnr,
@@ -112,9 +112,9 @@ export async function runProductionSapMigration() {
       console.log('🌱 Seeded default SAP connection configuration');
     }
 
-    // 5. Seed initial billing sample records if empty
+    // 5. Seed initial billing sample records only when explicitly opted in
     const [billRows] = await pool.query('SELECT COUNT(*) as count FROM sap_billing_sync');
-    if (billRows[0].count === 0) {
+    if (process.env.SEED_DEMO_DATA === 'true' && billRows[0].count === 0) {
       const sampleBilling = [
         {
           id: 'SAP-BILL-901',

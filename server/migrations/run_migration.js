@@ -25,9 +25,13 @@ export async function runCompleteMigration() {
     }
     console.log(`✅ Executed ${statements.length} table definitions successfully.`);
 
-    // Now seed data
-    await seedAllData();
-    console.log('🎉 Full database migration & seeding completed!');
+    // Seed dummy operational data ONLY when explicitly opted in
+    if (process.env.SEED_DEMO_DATA === 'true') {
+      await seedAllData();
+    } else {
+      console.log('🧼 Skipping dummy operational seed data (clean DB mode)');
+    }
+    console.log('🎉 Full database schema migration completed!');
     return true;
   } catch (error) {
     console.error('❌ Migration failed:', error);

@@ -262,8 +262,12 @@ export function attachHlsStream({
         if (data.fatal) {
           switch (data.type) {
             case Hls.ErrorTypes.NETWORK_ERROR:
-              console.warn(`[CameraStream] Network hiccup on ${targetUrl}, reloading...`);
-              hls.startLoad();
+              console.warn(`[CameraStream] Network hiccup on ${targetUrl}, retrying...`);
+              if (data.details === 'manifestLoadError' || data.details === 'manifestLoadTimeOut') {
+                scheduleReconnect(1800);
+              } else {
+                hls.startLoad();
+              }
               break;
             case Hls.ErrorTypes.MEDIA_ERROR:
               console.warn(`[CameraStream] Media error on ${targetUrl}, recovering...`);
@@ -273,7 +277,7 @@ export function attachHlsStream({
               consecutiveErrors++;
               console.warn(`[CameraStream] Stream hiccup on ${targetUrl}:`, data.details);
               scheduleReconnect(1500);
-              if (consecutiveErrors >= 3) {
+              if (consecutiveErrors >= 4) {
                 isResolved = false;
                 onError?.(data);
               }

@@ -109,6 +109,7 @@ export class CloudSyncService {
       // Stage 4: Operations & Sessions
       'weighbridge_sessions',
       'weigh_slips',
+      'vehicle_gate_movements',
       'loading_sessions',
       'dispatches',
       'trips',

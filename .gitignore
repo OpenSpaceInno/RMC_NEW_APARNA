@@ -26,5 +26,6 @@ bun.lockb
 .env
 .env.production
 server/.env
+server/hls_live/
 *.exe
 

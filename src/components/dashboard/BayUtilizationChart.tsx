@@ -11,7 +11,7 @@ export const BayUtilizationChart = ({ data }: BayUtilizationChartProps) => {
   const chartConfig = {
     utilization: {
       label: "Utilization %",
-      color: "hsl(var(--primary))",
+      color: "#56A9E8",
     },
   };
 

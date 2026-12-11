@@ -13,126 +13,138 @@
   border: none !important;
 }
 
-/* Definition of the design system. All colors, gradients, fonts, etc should be defined here. 
-All colors MUST be HSL.
-*/
+/*
+ * Aparna RMC Enterprise Suite Design System
+ * Primary Brand Accent: Industrial Orange (#F28C00 -> 35 100% 47%)
+ * Dominant Surface:     Pure White (#FFFFFF -> 0 0% 100%)
+ * App Canvas:           Light Concrete (#F3F5F7 -> 210 20% 96%)
+ * Navigation Surface:   Industrial Navy (#263746 -> 208 30% 21%)
+ * Secondary Highlight:  Sky Blue (#56A9E8 -> 206 76% 62%)
+ * Dark Ink Text:        #1E293B (217 33% 17%)
+ * Concrete Grey:        #64748B (215 16% 47%)
+ * Border Grey:          #E2E8F0 (214 32% 91%)
+ */
 
 @layer base {
   :root {
-    --background: 210 40% 98%;
-    --foreground: 215 25% 15%;
+    --background: 210 20% 96%;
+    --foreground: 217 33% 17%;
 
     --card: 0 0% 100%;
-    --card-foreground: 215 25% 15%;
+    --card-foreground: 217 33% 17%;
 
     --popover: 0 0% 100%;
-    --popover-foreground: 215 25% 15%;
+    --popover-foreground: 217 33% 17%;
 
-    --primary: 215 85% 35%;
+    /* Industrial Orange #F28C00 */
+    --primary: 35 100% 47%;
     --primary-foreground: 0 0% 100%;
 
-    --secondary: 210 30% 92%;
-    --secondary-foreground: 215 25% 15%;
+    /* Industrial Navy #263746 */
+    --secondary: 208 30% 21%;
+    --secondary-foreground: 0 0% 100%;
 
-    --muted: 210 30% 94%;
-    --muted-foreground: 215 15% 45%;
+    /* Light Concrete & Concrete Grey */
+    --muted: 210 20% 96%;
+    --muted-foreground: 215 16% 47%;
 
-    --accent: 210 30% 90%;
-    --accent-foreground: 215 25% 15%;
+    --accent: 210 24% 94%;
+    --accent-foreground: 208 30% 21%;
 
     --destructive: 0 75% 50%;
     --destructive-foreground: 0 0% 100%;
 
-    --border: 215 20% 88%;
-    --input: 215 20% 88%;
-    --ring: 215 85% 35%;
+    /* Border Grey #E2E8F0 */
+    --border: 214 32% 91%;
+    --input: 214 32% 91%;
+    /* Orange Focus State */
+    --ring: 35 100% 47%;
 
     --radius: 0.5rem;
 
-    /* Status colors */
-    --success: 142 75% 40%;
+    /* Status & Semantic Industrial Tokens */
+    --success: 142 71% 38%;
     --success-foreground: 0 0% 100%;
-    
-    --warning: 38 90% 50%;
-    --warning-foreground: 215 25% 15%;
-    
-    --info: 200 85% 45%;
-    --info-foreground: 0 0% 100%;
 
-    /* Sidebar - Industrial theme */
-    --sidebar-background: 217 25% 18%;
-    --sidebar-foreground: 210 30% 85%;
-    --sidebar-primary: 215 85% 45%;
+    --warning: 35 100% 47%;
+    --warning-foreground: 0 0% 100%;
+
+    /* Sky Blue #56A9E8 */
+    --info: 206 76% 62%;
+    --info-foreground: 208 30% 21%;
+
+    /* Industrial Brand Palette */
+    --industrial-orange: 35 100% 47%;
+    --industrial-navy: 208 30% 21%;
+    --industrial-sky: 206 76% 62%;
+    --industrial-concrete: 215 16% 47%;
+    --industrial-light: 210 20% 96%;
+
+    /* Sidebar - Industrial Navy (#263746) */
+    --sidebar-background: 208 30% 21%;
+    --sidebar-foreground: 210 25% 96%;
+    --sidebar-primary: 35 100% 47%;
     --sidebar-primary-foreground: 0 0% 100%;
-    --sidebar-accent: 217 25% 24%;
-    --sidebar-accent-foreground: 210 30% 90%;
-    --sidebar-border: 217 20% 30%;
-    --sidebar-ring: 215 85% 45%;
+    --sidebar-accent: 208 30% 27%;
+    --sidebar-accent-foreground: 0 0% 100%;
+    --sidebar-border: 208 26% 29%;
+    --sidebar-ring: 35 100% 47%;
 
-    /* Gradients */
-    --gradient-primary: linear-gradient(135deg, hsl(215 85% 35%), hsl(215 85% 45%));
-    --gradient-subtle: linear-gradient(180deg, hsl(210 40% 98%), hsl(210 30% 96%));
-    
     /* Shadows */
-    --shadow-sm: 0 1px 2px 0 hsl(215 25% 15% / 0.05);
-    --shadow-md: 0 4px 6px -1px hsl(215 25% 15% / 0.1);
-    --shadow-lg: 0 10px 15px -3px hsl(215 25% 15% / 0.15);
-    
+    --shadow-sm: 0 1px 2px 0 hsl(208 30% 21% / 0.05);
+    --shadow-md: 0 4px 10px -2px hsl(208 30% 21% / 0.08);
+    --shadow-lg: 0 12px 24px -6px hsl(208 30% 21% / 0.12);
+
     /* Transitions */
-    --transition-smooth: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+    --transition-smooth: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
   }
 
   .dark {
-    --background: 217 25% 12%;
-    --foreground: 210 30% 90%;
+    --background: 208 30% 12%;
+    --foreground: 210 25% 95%;
 
-    --card: 217 25% 16%;
-    --card-foreground: 210 30% 90%;
+    --card: 208 30% 16%;
+    --card-foreground: 210 25% 95%;
 
-    --popover: 217 25% 16%;
-    --popover-foreground: 210 30% 90%;
+    --popover: 208 30% 16%;
+    --popover-foreground: 210 25% 95%;
 
-    --primary: 215 85% 50%;
+    --primary: 35 100% 50%;
     --primary-foreground: 0 0% 100%;
 
-    --secondary: 217 25% 22%;
-    --secondary-foreground: 210 30% 85%;
+    --secondary: 208 28% 24%;
+    --secondary-foreground: 210 25% 95%;
 
-    --muted: 217 25% 20%;
-    --muted-foreground: 215 15% 60%;
+    --muted: 208 25% 20%;
+    --muted-foreground: 215 16% 65%;
 
-    --accent: 217 25% 24%;
-    --accent-foreground: 210 30% 90%;
+    --accent: 208 26% 24%;
+    --accent-foreground: 210 25% 95%;
 
     --destructive: 0 75% 55%;
     --destructive-foreground: 0 0% 100%;
 
-    --border: 217 20% 25%;
-    --input: 217 20% 25%;
-    --ring: 215 85% 50%;
+    --border: 208 24% 25%;
+    --input: 208 24% 25%;
+    --ring: 35 100% 50%;
 
-    /* Status colors for dark mode */
-    --success: 142 75% 45%;
+    --success: 142 71% 45%;
     --success-foreground: 0 0% 100%;
-    
-    --warning: 38 90% 55%;
-    --warning-foreground: 215 25% 15%;
-    
-    --info: 200 85% 50%;
-    --info-foreground: 0 0% 100%;
 
-    --sidebar-background: 217 25% 10%;
-    --sidebar-foreground: 210 30% 85%;
-    --sidebar-primary: 215 85% 50%;
+    --warning: 35 100% 50%;
+    --warning-foreground: 0 0% 100%;
+
+    --info: 206 76% 62%;
+    --info-foreground: 208 30% 12%;
+
+    --sidebar-background: 208 30% 16%;
+    --sidebar-foreground: 210 25% 95%;
+    --sidebar-primary: 35 100% 50%;
     --sidebar-primary-foreground: 0 0% 100%;
-    --sidebar-accent: 217 25% 18%;
-    --sidebar-accent-foreground: 210 30% 90%;
-    --sidebar-border: 217 20% 20%;
-    --sidebar-ring: 215 85% 50%;
-
-    --shadow-sm: 0 1px 2px 0 hsl(0 0% 0% / 0.2);
-    --shadow-md: 0 4px 6px -1px hsl(0 0% 0% / 0.3);
-    --shadow-lg: 0 10px 15px -3px hsl(0 0% 0% / 0.4);
+    --sidebar-accent: 208 30% 22%;
+    --sidebar-accent-foreground: 0 0% 100%;
+    --sidebar-border: 208 26% 24%;
+    --sidebar-ring: 35 100% 50%;
   }
 }
 
@@ -142,6 +154,30 @@ All colors MUST be HSL.
   }
 
   body {
-    @apply bg-background text-foreground;
+    @apply bg-background text-foreground antialiased;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  h1, h2, h3, h4 {
+    @apply text-[#263746] tracking-tight;
+  }
+}
+
+@layer components {
+  .erp-card {
+    @apply bg-card border border-border rounded-lg shadow-sm;
+  }
+
+  .erp-kpi-value {
+    @apply text-2xl font-bold text-[#F28C00] tabular-nums;
+  }
+
+  .erp-label {
+    @apply text-xs font-semibold text-[#263746];
+  }
+
+  .erp-section-header {
+    @apply text-sm font-semibold text-[#263746] border-b border-border pb-2 mb-4;
   }
 }

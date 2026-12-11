@@ -122,15 +122,17 @@ async function ensurePlantsTable() {
       await pool.query(`ALTER TABLE users ADD COLUMN plant_name VARCHAR(128) DEFAULT 'Plant 01 • Shamshabad Central'`);
     } catch (e) {}
 
-    // Check if initial plants exist; if not seed them
-    const [existing] = await pool.query('SELECT COUNT(*) as cnt FROM plants');
-    if (existing[0]?.cnt === 0) {
-      for (const p of memoryPlants) {
-        await pool.query(
-          `INSERT INTO plants (id, code, name, location, city, capacity_per_hour, contact_person, contact_phone, contact_email, status)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [p.id, p.code, p.name, p.location, p.city, p.capacityPerHour, p.contactPerson, p.contactPhone, p.contactEmail, p.status]
-        );
+    // Check if initial plants exist; seed only when explicitly opted in
+    if (process.env.SEED_DEMO_DATA === 'true') {
+      const [existing] = await pool.query('SELECT COUNT(*) as cnt FROM plants');
+      if (existing[0]?.cnt === 0) {
+        for (const p of memoryPlants) {
+          await pool.query(
+            `INSERT INTO plants (id, code, name, location, city, capacity_per_hour, contact_person, contact_phone, contact_email, status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [p.id, p.code, p.name, p.location, p.city, p.capacityPerHour, p.contactPerson, p.contactPhone, p.contactEmail, p.status]
+          );
+        }
       }
     }
     tableInitialized = true;
@@ -165,26 +167,9 @@ router.get('/', async (req, res) => {
     query += ' GROUP BY p.id ORDER BY p.code ASC';
 
     const [rows] = await pool.query(query, params);
-    if (rows && rows.length > 0) {
-      return res.json(rows.map(r => formatPlantRow(r)));
-    }
-    
-    // Return memoryPlants fallback if DB empty
-    let filtered = memoryPlants;
-    if (status && status !== 'all') {
-      filtered = filtered.filter(p => p.status === status);
-    }
-    if (search) {
-      const q = search.toLowerCase();
-      filtered = filtered.filter(p => 
-        p.name.toLowerCase().includes(q) || 
-        p.code.toLowerCase().includes(q) || 
-        p.location.toLowerCase().includes(q)
-      );
-    }
-    res.json(filtered);
+    return res.json((rows || []).map(r => formatPlantRow(r)));
   } catch (error) {
-    res.json(memoryPlants);
+    res.status(500).json({ error: error.message });
   }
 });
 
@@ -205,13 +190,8 @@ router.get('/:id', async (req, res) => {
       return res.json(formatPlantRow(rows[0]));
     }
 
-    const found = memoryPlants.find(p => p.id === req.params.id);
-    if (found) return res.json(found);
-
     res.status(404).json({ error: 'Plant not found' });
   } catch (error) {
-    const found = memoryPlants.find(p => p.id === req.params.id);
-    if (found) return res.json(found);
     res.status(500).json({ error: error.message });
   }
 });

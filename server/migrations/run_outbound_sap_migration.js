@@ -75,9 +75,9 @@ export async function runOutboundSapMigration() {
   `);
   console.log('✅ Created table: sap_exit_sync');
 
-  // 3. Seed sample Outbound Deliveries
+  // 3. Seed sample Outbound Deliveries only when explicitly opted in
   const [obdCount] = await pool.query('SELECT COUNT(*) as count FROM sap_outbound_deliveries');
-  if (obdCount[0].count === 0) {
+  if (process.env.SEED_DEMO_DATA === 'true' && obdCount[0].count === 0) {
     console.log('🌱 Seeding SAP Outbound Deliveries...');
     const deliveries = [
       {
@@ -202,9 +202,9 @@ export async function runOutboundSapMigration() {
     console.log(`✅ Seeded ${deliveries.length} SAP Outbound Deliveries!`);
   }
 
-  // 4. Seed sample completed exit transactions
+  // 4. Seed sample completed exit transactions only when explicitly opted in
   const [syncCount] = await pool.query('SELECT COUNT(*) as count FROM sap_exit_sync');
-  if (syncCount[0].count === 0) {
+  if (process.env.SEED_DEMO_DATA === 'true' && syncCount[0].count === 0) {
     console.log('🌱 Seeding initial SAP Exit Sync records...');
     const exitRecords = [
       {

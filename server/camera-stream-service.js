@@ -1,33 +1,79 @@
 // Physical IP Cameras & RTSP Feeds Service
-// Media server manager (MediaMTX / go2rtc / WebRTC / HLS)
+// Self-healing local FFmpeg -> HLS stream supervisor + MediaMTX/MJPEG/Snapshot support
 
 import { spawn } from 'child_process';
 import path from 'path';
 import fs from 'fs';
 import http from 'http';
 import net from 'net';
+import os from 'os';
 import { fileURLToPath } from 'url';
 import { pool } from './db.js';
+import { buildCameraRtspCandidates } from './security.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+export function resolveStreamName(deviceId = '') {
+  if (!deviceId) return 'live_cam1';
+  if (deviceId === 'cam_gate_1') return 'live_cam1';
+  if (deviceId === 'cam_gate_2' || deviceId === 'cam_gate_3') return 'live_cam2';
+  return String(deviceId).replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'cam';
+}
+
+function findBinaryRecursive(baseDir, binaryName, maxDepth = 4) {
+  if (!baseDir || !fs.existsSync(baseDir) || maxDepth < 0) return null;
+  try {
+    const entries = fs.readdirSync(baseDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = path.join(baseDir, entry.name);
+      if (entry.isFile() && entry.name.toLowerCase() === binaryName.toLowerCase()) {
+        return fullPath;
+      }
+    }
+    if (maxDepth > 0) {
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          const found = findBinaryRecursive(path.join(baseDir, entry.name), binaryName, maxDepth - 1);
+          if (found) return found;
+        }
+      }
+    }
+  } catch {
+    // ignore permission errors
+  }
+  return null;
+}
+
 export class CameraStreamService {
   constructor() {
     this.mediaMtxProcess = null;
-    
-    // Auto-locate mediamtx.exe and mediamtx.yml across possible roots
+
     const candidateRoots = [
-      path.resolve(__dirname, '..'),                      // rmc-gate-to-exit-main
-      path.resolve(process.cwd()),                        // current working dir
-      path.resolve(process.cwd(), '..'),                  // parent of cwd
-      path.resolve(__dirname, '../..'),                   // root repo
+      path.resolve(__dirname, '..'),
+      path.resolve(process.cwd()),
+      path.resolve(process.cwd(), '..'),
+      path.resolve(__dirname, '../..'),
     ];
 
-    this.rootDir = candidateRoots.find(dir => fs.existsSync(path.join(dir, 'mediamtx.exe'))) || path.resolve(__dirname, '..');
+    this.rootDir = candidateRoots.find((dir) => fs.existsSync(path.join(dir, 'mediamtx.exe'))) || path.resolve(__dirname, '..');
     this.exePath = path.join(this.rootDir, 'mediamtx.exe');
     this.configPath = path.join(this.rootDir, 'mediamtx.yml');
+    this.hlsRootDir = path.join(__dirname, 'hls_live');
     this.isRunning = false;
+
+    /** @type {Map<string, { deviceId: string, streamName: string, ip: string, proc: import('child_process').ChildProcess | null, stopped: boolean, restartTimer: any, starting: boolean, codec: string | null, lastError: string | null, startedAt: number }>} */
+    this.hlsWorkers = new Map();
+    this.bridgeWorkers = new Map();
+    this._mjpegHubs = new Map();
+    this._watchdogTimer = null;
+    this._cachedBinaries = {};
+
+    try {
+      fs.mkdirSync(this.hlsRootDir, { recursive: true });
+    } catch {
+      // ignore
+    }
 
     this.streamEndpoints = {
       hlsPort: 8888,
@@ -35,13 +81,55 @@ export class CameraStreamService {
       rtspPort: 8554,
       apiPort: 9997,
     };
+
+    const cleanupOnExit = () => {
+      this.stopAllStreams();
+    };
+    process.once('exit', cleanupOnExit);
+    process.once('SIGINT', () => {
+      cleanupOnExit();
+      process.exit(0);
+    });
+    process.once('SIGTERM', () => {
+      cleanupOnExit();
+      process.exit(0);
+    });
   }
 
-  /**
-   * Check if MediaMTX port is responsive
-   * @param {number} port 
-   * @returns {Promise<boolean>}
-   */
+  getBinaryPath(name = 'ffmpeg') {
+    if (this._cachedBinaries[name] && fs.existsSync(this._cachedBinaries[name])) {
+      return this._cachedBinaries[name];
+    }
+
+    const exeName = process.platform === 'win32' ? `${name}.exe` : name;
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    const wingetPkgRoot = path.join(localAppData, 'Microsoft', 'WinGet', 'Packages');
+    const foundWinget = findBinaryRecursive(wingetPkgRoot, exeName, 4);
+    if (foundWinget) {
+      this._cachedBinaries[name] = foundWinget;
+      return foundWinget;
+    }
+
+    // Check local server/project directory
+    for (const dir of [__dirname, this.rootDir, path.join(this.rootDir, 'bin')]) {
+      const candidate = path.join(dir, exeName);
+      if (fs.existsSync(candidate)) {
+        this._cachedBinaries[name] = candidate;
+        return candidate;
+      }
+    }
+
+    return exeName;
+  }
+
+  getFfmpegPath() {
+    return this.getBinaryPath('ffmpeg');
+  }
+
+  getFfprobePath() {
+    return this.getBinaryPath('ffprobe');
+  }
+
   async isPortOpen(port) {
     return new Promise((resolve) => {
       const socket = new net.Socket();
@@ -63,30 +151,25 @@ export class CameraStreamService {
     });
   }
 
-  /**
-   * Start MediaMTX if available and not already listening
-   */
   async ensureMediaServerRunning() {
     const isHlsUp = await this.isPortOpen(this.streamEndpoints.hlsPort);
     if (isHlsUp) {
       this.isRunning = true;
-      console.log(`📹 MediaMTX media server already active on port ${this.streamEndpoints.hlsPort} (HLS) / ${this.streamEndpoints.webrtcPort} (WebRTC)`);
+      console.log(`📹 MediaMTX media server active on port ${this.streamEndpoints.hlsPort} (HLS)`);
       return true;
     }
 
     if (!fs.existsSync(this.exePath)) {
-      console.log(`⚠️ mediamtx.exe not found at ${this.exePath}. Video feeds will use direct HLS / Canvas simulation.`);
+      console.log(`📹 Self-contained FFmpeg HLS engine active (serving local live streams at /hls/<stream>/index.m3u8)`);
       return false;
     }
 
     try {
-      console.log(`🚀 Starting MediaMTX media server from ${this.exePath}...`);
       this.mediaMtxProcess = spawn(this.exePath, [this.configPath], {
         cwd: this.rootDir,
         stdio: 'ignore',
-        detached: true
+        detached: true,
       });
-
       this.mediaMtxProcess.unref();
       this.isRunning = true;
       console.log('✅ MediaMTX spawned successfully.');
@@ -98,155 +181,413 @@ export class CameraStreamService {
   }
 
   /**
-   * Locate FFmpeg binary on Windows or system PATH
+   * Probe an RTSP URL with FFmpeg to verify auth/stream path and detect video codec (h264 vs hevc)
    */
-  getFfmpegPath() {
-    const wingetPath = path.join(
-      process.env.LOCALAPPDATA || 'C:\\Users\\surad\\AppData\\Local',
-      'Microsoft\\WinGet\\Packages\\Gyan.FFmpeg.Shared_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-9.0.2-full_build-shared\\bin\\ffmpeg.exe'
-    );
-    if (fs.existsSync(wingetPath)) return wingetPath;
-    return 'ffmpeg';
+  async probeRtspStream(url) {
+    const ffmpegBin = this.getFfmpegPath();
+    return new Promise((resolve) => {
+      let stderr = '';
+      const proc = spawn(
+        ffmpegBin,
+        ['-rtsp_transport', 'tcp', '-timeout', '4000000', '-i', url, '-t', '0.5', '-f', 'null', '-'],
+        { windowsHide: true }
+      );
+      const timer = setTimeout(() => {
+        try { proc.kill('SIGKILL'); } catch { }
+        resolve({ ok: false, codec: null, error: 'RTSP probe timeout' });
+      }, 6500);
+
+      proc.stderr.on('data', (chunk) => {
+        stderr += chunk.toString();
+      });
+      proc.on('error', (err) => {
+        clearTimeout(timer);
+        resolve({ ok: false, codec: null, error: err.message });
+      });
+      proc.on('close', (code) => {
+        clearTimeout(timer);
+        const videoMatch = stderr.match(/Video:\s*([a-zA-Z0-9_]+)/i);
+        const hasInput = /Input #0/i.test(stderr) && Boolean(videoMatch);
+        if (hasInput || code === 0) {
+          resolve({
+            ok: true,
+            codec: videoMatch ? videoMatch[1].toLowerCase() : 'unknown',
+            error: null,
+          });
+        } else {
+          const authErr = /401|Unauthorized/i.test(stderr);
+          resolve({
+            ok: false,
+            codec: null,
+            error: authErr ? '401 Unauthorized' : (stderr.split('\n').slice(-3).join(' ').trim() || `Exit ${code}`),
+          });
+        }
+      });
+    });
+  }
+
+  getStreamPlaylistPath(streamName) {
+    return path.join(this.hlsRootDir, streamName, 'index.m3u8');
+  }
+
+  getStreamDir(streamName) {
+    return path.join(this.hlsRootDir, streamName);
   }
 
   /**
-   * Automatically start and supervise plant camera streaming bridges in background.
-   * Runs 100% detached with zero console windows. Survives CMD closures.
+   * Stop an active camera HLS worker cleanly
    */
-  async ensurePlantBridgesRunning() {
-    // Check if plant cameras exist on local network
-    const cam1Check = await this.checkTcpPort('192.168.0.101', 554, 800);
-    const cam2Check = await this.checkTcpPort('192.168.0.99', 554, 800);
+  stopCameraStream(deviceId) {
+    const worker = this.hlsWorkers.get(deviceId);
+    if (!worker) return;
+    worker.stopped = true;
+    if (worker.restartTimer) {
+      clearTimeout(worker.restartTimer);
+      worker.restartTimer = null;
+    }
+    if (worker.proc && !worker.proc.killed) {
+      try {
+        worker.proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+    this.hlsWorkers.delete(deviceId);
+  }
 
-    if (!cam1Check.reachable && !cam2Check.reachable) {
-      // Cloud VPS or network without plant cameras: skip local bridge
-      return false;
+  stopAllStreams() {
+    for (const deviceId of Array.from(this.hlsWorkers.keys())) {
+      this.stopCameraStream(deviceId);
+    }
+    this.disconnectAllMjpegClients();
+    if (this._watchdogTimer) {
+      clearInterval(this._watchdogTimer);
+      this._watchdogTimer = null;
+    }
+  }
+
+  /**
+   * Start or restart the persistent self-healing FFmpeg -> HLS worker for a configured camera
+   */
+  async syncCameraStream(deviceId, forceRestart = false) {
+    if (!deviceId) return { started: false, reason: 'Missing deviceId' };
+
+    const [camRows] = await pool.query('SELECT * FROM camera_devices WHERE device_id = ? OR id = ? LIMIT 1', [deviceId, deviceId]);
+    if (!camRows || camRows.length === 0) {
+      this.stopCameraStream(deviceId);
+      return { started: false, reason: 'Camera not found' };
+    }
+    const cam = camRows[0];
+    const [rtspRows] = await pool.query('SELECT * FROM device_rtsp_config WHERE device_id = ? LIMIT 1', [cam.device_id]);
+    const rtsp = rtspRows[0] || { enabled: 1, port: 554, stream_path: '/ch1/sub/av_stream' };
+
+    if (rtsp.enabled === 0 || rtsp.enabled === false) {
+      this.stopCameraStream(cam.device_id);
+      return { started: false, reason: 'RTSP disabled' };
     }
 
-    const ffmpegBin = this.getFfmpegPath();
-    const cloudTarget = process.env.CLOUD_RTSP_TARGET || 'rtsp://213.210.37.249:8554';
+    const streamName = resolveStreamName(cam.device_id);
+    const existing = this.hlsWorkers.get(cam.device_id);
+    if (existing && !forceRestart && !existing.stopped && existing.proc && !existing.proc.killed) {
+      return { started: true, streamName, alreadyRunning: true };
+    }
 
-    const bridges = [
-      {
-        id: 'cam1_direct',
-        name: 'Camera 1 (Entry ANPR 3K HEVC -> H.264 @ Cloud live_cam1)',
-        reachable: cam1Check.reachable,
-        args: [
-          '-rtsp_transport', 'tcp',
-          '-timeout', '5000000',
-          '-i', 'rtsp://admin:Password@123@192.168.0.101:554/ch1/main/av_stream',
-          '-c:v', 'libx264',
-          '-preset', 'ultrafast',
-          '-tune', 'zerolatency',
-          '-g', '25',
-          '-keyint_min', '25',
-          '-sc_threshold', '0',
-          '-b:v', '2500k',
-          '-maxrate', '3000k',
-          '-bufsize', '5000k',
-          '-pix_fmt', 'yuv420p',
-          '-an',
-          '-rtsp_transport', 'tcp',
-          '-f', 'rtsp',
-          `${cloudTarget}/live_cam1`
-        ]
-      },
-      {
-        id: 'cam2_direct',
-        name: 'Camera 2 (Weighbridge Scale 1080p H.264 Copy -> Cloud live_cam2)',
-        reachable: cam2Check.reachable,
-        args: [
-          '-rtsp_transport', 'tcp',
-          '-timeout', '5000000',
-          '-i', 'rtsp://admin:Password@123@192.168.0.99:554/Streaming/Channels/101',
-          '-c', 'copy',
-          '-an',
-          '-rtsp_transport', 'tcp',
-          '-f', 'rtsp',
-          `${cloudTarget}/live_cam2`
-        ]
+    if (forceRestart || existing) {
+      this.stopCameraStream(cam.device_id);
+    }
+
+    const ip = cam.ip_address;
+    const port = Number(rtsp.port) || 554;
+    if (!ip) return { started: false, reason: 'Missing camera IP' };
+
+    const tcpCheck = await this.checkTcpPort(ip, port, 1200);
+    if (!tcpCheck.reachable) {
+      await pool.query("UPDATE camera_devices SET status = 'offline' WHERE device_id = ?", [cam.device_id]).catch(() => { });
+      return { started: false, streamName, reason: tcpCheck.error || 'Camera IP unreachable on LAN' };
+    }
+
+    await pool.query("UPDATE camera_devices SET status = 'online', last_seen = NOW() WHERE device_id = ?", [cam.device_id]).catch(() => { });
+
+    // Ensure hls_proxy_url points cleanly to /hls/<streamName>/index.m3u8
+    const expectedHlsUrl = `/hls/${streamName}/index.m3u8`;
+    if (rtspRows.length > 0 && rtsp.hls_proxy_url !== expectedHlsUrl) {
+      await pool.query('UPDATE device_rtsp_config SET hls_proxy_url = ? WHERE device_id = ?', [expectedHlsUrl, cam.device_id]).catch(() => { });
+    }
+
+    const candidates = buildCameraRtspCandidates(cam, rtsp);
+    if (candidates.length === 0) {
+      return { started: false, streamName, reason: 'No valid RTSP URL candidates' };
+    }
+
+    // Find first working RTSP URL and inspect codec
+    let workingUrl = null;
+    let detectedCodec = null;
+    let lastProbeErr = null;
+    for (const candidate of candidates) {
+      const probe = await this.probeRtspStream(candidate);
+      if (probe.ok) {
+        workingUrl = candidate;
+        detectedCodec = probe.codec;
+        break;
       }
+      lastProbeErr = probe.error;
+    }
+
+    if (!workingUrl) {
+      console.warn(`⚠️ [LiveStream:${cam.device_id}] Could not open RTSP stream on ${ip}:${port} (${lastProbeErr || 'unknown'})`);
+      return { started: false, streamName, reason: lastProbeErr || 'RTSP handshake failed' };
+    }
+
+    const streamDir = this.getStreamDir(streamName);
+    try {
+      fs.mkdirSync(streamDir, { recursive: true });
+      // Clean stale segments from prior runs so browser never plays old segments
+      for (const f of fs.readdirSync(streamDir)) {
+        if (f.endsWith('.ts') || f.endsWith('.m3u8')) {
+          fs.unlinkSync(path.join(streamDir, f));
+        }
+      }
+    } catch {
+      // ignore cleanup issues
+    }
+
+    const playlistPath = this.getStreamPlaylistPath(streamName);
+    const segPattern = path.join(streamDir, 'seg_%05d.ts');
+    const ffmpegBin = this.getFfmpegPath();
+    const isH264 = detectedCodec === 'h264';
+
+    const videoArgs = isH264
+      ? ['-c:v', 'copy']
+      : [
+        '-c:v', 'libx264',
+        '-preset', 'ultrafast',
+        '-tune', 'zerolatency',
+        '-profile:v', 'baseline',
+        '-level', '3.1',
+        '-g', '25',
+        '-keyint_min', '25',
+        '-sc_threshold', '0',
+        '-b:v', '1500k',
+        '-maxrate', '2000k',
+        '-bufsize', '3000k',
+        '-pix_fmt', 'yuv420p',
+      ];
+
+    const ffmpegArgs = [
+      '-loglevel', 'warning',
+      '-rtsp_transport', rtsp.transport === 'udp' ? 'udp' : 'tcp',
+      '-fflags', '+genpts+nobuffer+discardcorrupt',
+      '-flags', 'low_delay',
+      '-timeout', '8000000',
+      '-i', workingUrl,
+      ...videoArgs,
+      '-an',
+      '-f', 'hls',
+      '-hls_time', '1',
+      '-hls_list_size', '5',
+      '-hls_flags', 'delete_segments+append_list+independent_segments+omit_endlist',
+      '-hls_allow_cache', '0',
+      '-hls_segment_filename', segPattern,
+      playlistPath,
     ];
 
-    if (!this.bridgeWorkers) this.bridgeWorkers = new Map();
+    const worker = {
+      deviceId: cam.device_id,
+      streamName,
+      ip,
+      proc: null,
+      stopped: false,
+      restartTimer: null,
+      starting: true,
+      codec: detectedCodec,
+      lastError: null,
+      startedAt: Date.now(),
+    };
+    this.hlsWorkers.set(cam.device_id, worker);
 
-    for (const bridge of bridges) {
-      if (!bridge.reachable || this.bridgeWorkers.has(bridge.id)) continue;
+    const launch = () => {
+      if (worker.stopped) return;
+      console.log(`📹 [LiveStream] Starting HLS worker for ${cam.name} (${cam.device_id}) -> /hls/${streamName}/index.m3u8 [codec=${detectedCodec}, mode=${isH264 ? 'copy' : 'h264-transcode'}]`);
+      const proc = spawn(ffmpegBin, ffmpegArgs, {
+        windowsHide: true,
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      worker.proc = proc;
+      worker.startedAt = Date.now();
+      worker.starting = false;
 
-      const launchWorker = () => {
-        try {
-          console.log(`🚀 [AutoBridge] Starting detached background stream for ${bridge.name}...`);
-          const proc = spawn(ffmpegBin, bridge.args, {
-            detached: true,
-            stdio: 'ignore',
-            windowsHide: true
-          });
+      let errTail = '';
+      proc.stderr?.on('data', (chunk) => {
+        errTail = (errTail + chunk.toString()).slice(-400);
+      });
 
-          proc.unref();
-          this.bridgeWorkers.set(bridge.id, proc);
+      proc.on('exit', (code) => {
+        worker.proc = null;
+        if (worker.stopped) return;
+        worker.lastError = errTail.trim() || `FFmpeg exited with code ${code}`;
+        console.warn(`⚠️ [LiveStream:${cam.device_id}] Stream interrupted (code ${code}). Auto-reconnecting in 3s...`);
+        worker.restartTimer = setTimeout(() => {
+          worker.restartTimer = null;
+          if (!worker.stopped) launch();
+        }, 3000);
+      });
 
-          proc.on('exit', (code) => {
-            console.log(`⚠️ [AutoBridge] ${bridge.name} ended (exit ${code}). Auto-restarting in 3s...`);
-            this.bridgeWorkers.delete(bridge.id);
-            setTimeout(launchWorker, 3000);
-          });
+      proc.on('error', (err) => {
+        worker.proc = null;
+        if (worker.stopped) return;
+        worker.lastError = err.message;
+        console.warn(`⚠️ [LiveStream:${cam.device_id}] Process error (${err.message}). Retrying in 5s...`);
+        worker.restartTimer = setTimeout(() => {
+          worker.restartTimer = null;
+          if (!worker.stopped) launch();
+        }, 5000);
+      });
+    };
 
-          proc.on('error', (err) => {
-            console.warn(`⚠️ [AutoBridge] ${bridge.name} error: ${err.message}. Retrying in 5s...`);
-            this.bridgeWorkers.delete(bridge.id);
-            setTimeout(launchWorker, 5000);
-          });
-        } catch (e) {
-          console.error(`Failed to launch ${bridge.name}:`, e.message);
-        }
-      };
+    launch();
 
-      launchWorker();
+    // Wait briefly (up to 4s) for first playlist segment so callers get immediate live playback
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline) {
+      if (fs.existsSync(playlistPath)) break;
+      await new Promise((r) => setTimeout(r, 250));
     }
 
-    return true;
+    return {
+      started: true,
+      streamName,
+      hlsUrl: expectedHlsUrl,
+      codec: detectedCodec,
+      playlistReady: fs.existsSync(playlistPath),
+    };
   }
 
   /**
-   * Fast probe of remote TCP port (e.g. camera RTSP port 554)
-   * @param {string} host
-   * @param {number} port
-   * @param {number} timeoutMs
-   * @returns {Promise<{reachable: boolean, latencyMs?: number, error?: string}>}
+   * Ensure all configured cameras in DB are streaming and supervise stale/disconnected streams
    */
+  async ensurePlantBridgesRunning() {
+    try {
+      const [cams] = await pool.query(
+        `SELECT c.device_id, c.name, c.ip_address, r.enabled
+         FROM camera_devices c
+         LEFT JOIN device_rtsp_config r ON c.device_id = r.device_id
+         ORDER BY c.created_at ASC`
+      );
+
+      for (const cam of cams) {
+        if (cam.enabled === 0 || cam.enabled === false) continue;
+        this.syncCameraStream(cam.device_id).catch((err) =>
+          console.warn(`Stream sync warning for ${cam.device_id}:`, err.message)
+        );
+      }
+
+      // Start background supervisor watchdog (once) to revive stalled streams or newly reachable cameras
+      if (!this._watchdogTimer) {
+        this._watchdogTimer = setInterval(() => {
+          this.superviseCameraStreams().catch(() => { });
+        }, 20000);
+        this._watchdogTimer.unref?.();
+      }
+      return true;
+    } catch (err) {
+      console.warn('ensurePlantBridgesRunning warning:', err.message);
+      return false;
+    }
+  }
+
+  async superviseCameraStreams() {
+    const [cams] = await pool.query(
+      `SELECT c.device_id, c.ip_address, r.enabled
+       FROM camera_devices c
+       LEFT JOIN device_rtsp_config r ON c.device_id = r.device_id`
+    ).catch(() => [[]]);
+
+    const activeIds = new Set(cams.map((c) => c.device_id));
+    for (const id of Array.from(this.hlsWorkers.keys())) {
+      if (!activeIds.has(id)) {
+        this.stopCameraStream(id);
+      }
+    }
+
+    for (const cam of cams) {
+      if (cam.enabled === 0 || cam.enabled === false) {
+        this.stopCameraStream(cam.device_id);
+        continue;
+      }
+
+      const worker = this.hlsWorkers.get(cam.device_id);
+      if (!worker) {
+        // Retry cameras that were previously offline/not yet started
+        this.syncCameraStream(cam.device_id).catch(() => { });
+        continue;
+      }
+
+      // Detect frozen FFmpeg worker where index.m3u8 hasn't been touched in >25 seconds
+      const playlistPath = this.getStreamPlaylistPath(worker.streamName);
+      if (worker.proc && Date.now() - worker.startedAt > 25000) {
+        let stale = false;
+        try {
+          if (!fs.existsSync(playlistPath)) {
+            stale = true;
+          } else {
+            const stat = fs.statSync(playlistPath);
+            if (Date.now() - stat.mtimeMs > 25000) stale = true;
+          }
+        } catch {
+          stale = true;
+        }
+        if (stale) {
+          console.warn(`🔄 [Watchdog] Stream ${worker.streamName} stalled >25s; restarting FFmpeg worker...`);
+          this.syncCameraStream(cam.device_id, true).catch(() => { });
+        }
+      }
+    }
+  }
+
+  async ensureStreamByName(streamName) {
+    const cleanTarget = String(streamName || '').toLowerCase();
+    if (!cleanTarget) return false;
+
+    for (const w of this.hlsWorkers.values()) {
+      if (w.streamName === cleanTarget && w.proc && !w.proc.killed) {
+        return true;
+      }
+    }
+
+    const [cams] = await pool.query('SELECT device_id FROM camera_devices').catch(() => [[]]);
+    for (const cam of cams) {
+      if (resolveStreamName(cam.device_id) === cleanTarget) {
+        const res = await this.syncCameraStream(cam.device_id);
+        return Boolean(res?.started);
+      }
+    }
+    return false;
+  }
+
   async checkTcpPort(host, port = 554, timeoutMs = 600) {
     const start = Date.now();
     return new Promise((resolve) => {
       const socket = new net.Socket();
       socket.setTimeout(timeoutMs);
-
       socket.on('connect', () => {
         const latencyMs = Date.now() - start;
         socket.destroy();
         resolve({ reachable: true, latencyMs });
       });
-
       socket.on('timeout', () => {
         socket.destroy();
         resolve({ reachable: false, error: 'Connection timed out (Host unreachable / Cable unplugged)' });
       });
-
       socket.on('error', (err) => {
         socket.destroy();
         resolve({ reachable: false, error: err.message });
       });
-
       socket.connect(port, host);
     });
   }
 
-  /**
-   * Get detailed camera network & hardware diagnostics
-   */
   async getDetailedDiagnostics() {
     const baseStatus = await this.getStreamStatus();
-
-    // Probe configured cameras
     const cameraProbes = await Promise.all(
       baseStatus.physicalCameras.map(async (cam) => {
         const probe = await this.checkTcpPort(cam.ip, 554, 700);
@@ -259,12 +600,10 @@ export class CameraStreamService {
       })
     );
 
-    // Identify primary issue
-    const allCamerasOffline = cameraProbes.every(c => !c.online);
-    let recommendation = 'Physical cameras connected and ready.';
-    if (allCamerasOffline) {
-      recommendation = 'Ethernet network cable to CCTV PoE switch is unplugged or cameras are powered off. Connect LAN cable or use Live WebCam / Realistic CCTV mode.';
-    }
+    const allCamerasOffline = cameraProbes.length > 0 && cameraProbes.every((c) => !c.online);
+    const recommendation = allCamerasOffline
+      ? 'Cameras are currently unreachable on the local subnet.'
+      : 'Physical cameras connected and streaming via local FFmpeg HLS.';
 
     return {
       timestamp: new Date().toISOString(),
@@ -274,57 +613,35 @@ export class CameraStreamService {
       networkSummary: {
         allCamerasOffline,
         activeHlsUrls: baseStatus.protocols.hls.urls,
-      }
+      },
     };
   }
 
-  /**
-   * Get real-time status of camera streams
-   */
   async getStreamStatus() {
     const hlsOpen = await this.isPortOpen(this.streamEndpoints.hlsPort);
     const webrtcOpen = await this.isPortOpen(this.streamEndpoints.webrtcPort);
     const rtspOpen = await this.isPortOpen(this.streamEndpoints.rtspPort);
 
-    let physicalCameras = [
-      {
-        id: 'cam_gate_1',
-        name: 'ANPR Camera (Gate Entry)',
-        ip: '192.168.0.101',
-        rtsp: 'rtsp://admin:Password@123@192.168.0.101:554/ch1/main/av_stream',
-        hlsProxy: `/hls/cam1/index.m3u8`
-      },
-      {
-        id: 'cam_gate_2',
-        name: 'IP Camera (Overview Lane)',
-        ip: '192.168.0.99',
-        rtsp: 'rtsp://admin:Password@123@192.168.0.99:554/Streaming/Channels/101',
-        hlsProxy: `/hls/cam2/index.m3u8`
-      },
-      {
-        id: 'cam_gate_3',
-        name: 'Exit & Weighbridge Camera (Gate Exit)',
-        ip: '192.168.0.99',
-        rtsp: 'rtsp://admin:Password@123@192.168.0.99:554/Streaming/Channels/101',
-        hlsProxy: `/hls/cam3/index.m3u8`
-      }
-    ];
+    let physicalCameras = [];
+    const hlsUrls = {};
 
     try {
       const [rows] = await pool.query('SELECT * FROM camera_devices ORDER BY created_at');
-      if (Array.isArray(rows) && rows.length > 0) {
-        physicalCameras = rows.map((r, i) => {
-          const safePath = r.device_id === 'cam_gate_1' ? 'live_cam1' 
-            : r.device_id === 'cam_gate_2' ? 'live_cam2' 
-            : r.device_id === 'cam_gate_3' ? 'live_cam2' 
-            : r.device_id.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || `cam${i + 1}`;
+      if (Array.isArray(rows)) {
+        physicalCameras = rows.map((r) => {
+          const safePath = resolveStreamName(r.device_id);
+          const hlsUrl = `/hls/${safePath}/index.m3u8`;
+          const worker = this.hlsWorkers.get(r.device_id);
+          const playlistReady = fs.existsSync(this.getStreamPlaylistPath(safePath));
+          hlsUrls[safePath] = hlsUrl;
           return {
             id: r.device_id,
             name: r.name,
             ip: r.ip_address,
             location: r.location,
-            rtsp: `rtsp://admin:Password@123@${r.ip_address || '192.168.0.100'}:554/ch1/main/av_stream`,
-            hlsProxy: `/hls/${safePath}/index.m3u8`
+            hlsProxy: hlsUrl,
+            streamActive: Boolean(worker?.proc && !worker.proc.killed && playlistReady),
+            codec: worker?.codec || null,
           };
         });
       }
@@ -333,41 +650,28 @@ export class CameraStreamService {
     }
 
     return {
-      mediaServerActive: hlsOpen,
+      mediaServerActive: hlsOpen || this.hlsWorkers.size > 0,
+      localHlsActiveCount: this.hlsWorkers.size,
       protocols: {
         hls: {
           port: this.streamEndpoints.hlsPort,
-          active: hlsOpen,
-          urls: {
-            live_cam1: `/hls/live_cam1/index.m3u8`,
-            live_cam2: `/hls/live_cam2/index.m3u8`,
-            cam1: `/hls/cam1/index.m3u8`,
-            cam2: `/hls/cam2/index.m3u8`,
-            cam3: `/hls/cam3/index.m3u8`,
-            exit2: `/hls/exit2/index.m3u8`,
-            test: `/hls/test/index.m3u8`,
-          }
+          active: hlsOpen || this.hlsWorkers.size > 0,
+          urls: hlsUrls,
         },
         webrtc: {
           port: this.streamEndpoints.webrtcPort,
           active: webrtcOpen,
-          urls: {
-            cam1: `http://localhost:${this.streamEndpoints.webrtcPort}/cam1/whep`,
-            cam2: `http://localhost:${this.streamEndpoints.webrtcPort}/cam2/whep`,
-          }
+          urls: {},
         },
         rtsp: {
           port: this.streamEndpoints.rtspPort,
-          active: rtspOpen
-        }
+          active: rtspOpen,
+        },
       },
-      physicalCameras
+      physicalCameras,
     };
   }
 
-  /**
-   * Determine if an IP is in RFC 1918 private range (e.g. 192.168.x.x)
-   */
   isPrivateIp(ip) {
     if (!ip) return false;
     return (
@@ -379,26 +683,18 @@ export class CameraStreamService {
     );
   }
 
-  /**
-   * Safely encode special characters in RTSP credentials (e.g. '@' in password -> '%40')
-   */
   sanitizeRtspUrl(url) {
     if (!url || !url.startsWith('rtsp://')) return url;
     try {
       const withoutProto = url.slice(7);
       const lastAt = withoutProto.lastIndexOf('@');
       if (lastAt === -1) return url;
-
       const userinfo = withoutProto.substring(0, lastAt);
       const hostAndPath = withoutProto.substring(lastAt + 1);
-
       const colonIdx = userinfo.indexOf(':');
       if (colonIdx === -1) return url;
-
       const user = userinfo.substring(0, colonIdx);
       const pass = userinfo.substring(colonIdx + 1);
-
-      // If pass already contains '%', leave it, otherwise URL-encode '@' and other reserved chars
       const cleanPass = pass.includes('%') ? pass : encodeURIComponent(pass);
       return `rtsp://${user}:${cleanPass}@${hostAndPath}`;
     } catch {
@@ -406,11 +702,6 @@ export class CameraStreamService {
     }
   }
 
-  /**
-   * Dynamically update or add an active stream path in MediaMTX via its REST API
-   * @param {string} pathName
-   * @param {string} sourceUrl
-   */
   async updateMediaMtxPath(pathName, sourceUrl) {
     const targetHost = process.env.MEDIAMTX_HOST || '127.0.0.1';
     const apiPort = this.streamEndpoints.apiPort || 9997;
@@ -420,48 +711,178 @@ export class CameraStreamService {
       source: cleanUrl || 'publisher',
       sourceProtocol: 'tcp',
       sourceOnDemand: true,
-      overridePublisher: true
+      overridePublisher: true,
     });
 
-    const sendRequest = (method, urlPath) => {
-      return new Promise((resolve) => {
-        const req = http.request({
-          hostname: targetHost,
-          port: apiPort,
-          path: urlPath,
-          method: method,
-          headers: {
-            'Content-Type': 'application/json',
-            'Content-Length': Buffer.byteLength(payload)
+    const sendRequest = (method, urlPath) =>
+      new Promise((resolve) => {
+        const req = http.request(
+          {
+            hostname: targetHost,
+            port: apiPort,
+            path: urlPath,
+            method,
+            headers: {
+              'Content-Type': 'application/json',
+              'Content-Length': Buffer.byteLength(payload),
+            },
+            timeout: 1500,
           },
-          timeout: 2500
-        }, (res) => {
-          let data = '';
-          res.on('data', chunk => data += chunk);
-          res.on('end', () => resolve({ status: res.statusCode, data }));
-        });
-
+          (res) => {
+            let data = '';
+            res.on('data', (chunk) => (data += chunk));
+            res.on('end', () => resolve({ status: res.statusCode, data }));
+          }
+        );
         req.on('error', (err) => resolve({ status: 500, error: err.message }));
-        req.on('timeout', () => { req.destroy(); resolve({ status: 408, error: 'Timeout' }); });
+        req.on('timeout', () => {
+          req.destroy();
+          resolve({ status: 408, error: 'Timeout' });
+        });
         req.write(payload);
         req.end();
       });
-    };
 
     try {
-      // Attempt PATCH first (updates existing entry)
       let res = await sendRequest('PATCH', `/v3/config/paths/patch/${pathName}`);
       if (res.status === 404) {
-        // If path does not exist, add it
         res = await sendRequest('POST', `/v3/config/paths/add/${pathName}`);
       }
       return { success: res.status >= 200 && res.status < 300, ...res };
     } catch (e) {
-      console.warn(`MediaMTX API update failed for ${pathName}:`, e.message);
       return { success: false, error: e.message };
     }
   }
 
+  disconnectAllMjpegClients() {
+    if (this._mjpegHubs) {
+      for (const [, hub] of this._mjpegHubs.entries()) {
+        for (const client of hub.clients) {
+          try { client.end(); } catch { }
+        }
+        hub.clients.clear();
+        if (hub.proc && !hub.proc.killed) {
+          try { hub.proc.kill('SIGKILL'); } catch { }
+        }
+      }
+      this._mjpegHubs.clear();
+    }
+  }
+
+  async captureSnapshot(rtspCandidates = []) {
+    const ffmpegBin = this.getFfmpegPath();
+    for (const url of rtspCandidates) {
+      try {
+        const buffer = await new Promise((resolve, reject) => {
+          const proc = spawn(
+            ffmpegBin,
+            [
+              '-rtsp_transport', 'tcp',
+              '-timeout', '5000000',
+              '-y',
+              '-i', url,
+              '-frames:v', '1',
+              '-f', 'image2pipe',
+              '-vcodec', 'mjpeg',
+              'pipe:1',
+            ],
+            { windowsHide: true }
+          );
+
+          const chunks = [];
+          const timer = setTimeout(() => {
+            try { proc.kill('SIGKILL'); } catch { }
+            reject(new Error('Snapshot timeout'));
+          }, 7000);
+
+          proc.stdout.on('data', (d) => chunks.push(d));
+          proc.on('error', (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+          proc.on('close', (code) => {
+            clearTimeout(timer);
+            const buf = Buffer.concat(chunks);
+            if (code === 0 && buf.length > 0) resolve(buf);
+            else reject(new Error(`FFmpeg exited with code ${code}`));
+          });
+        });
+        return { success: true, buffer, url };
+      } catch {
+        // try next candidate
+      }
+    }
+    return { success: false, error: 'Unable to capture snapshot from camera RTSP stream' };
+  }
+
+  async attachMjpegClient(deviceId, rtspCandidates = [], fps = 3, res) {
+    if (!this._mjpegHubs) this._mjpegHubs = new Map();
+    const ffmpegBin = this.getFfmpegPath();
+
+    res.writeHead(200, {
+      'Content-Type': 'multipart/x-mixed-replace; boundary=frame',
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+      Connection: 'keep-alive',
+    });
+
+    let hub = this._mjpegHubs.get(deviceId);
+    if (!hub) {
+      hub = { clients: new Set(), proc: null, buffer: Buffer.alloc(0) };
+      this._mjpegHubs.set(deviceId, hub);
+
+      // Find first working RTSP candidate
+      let activeUrl = rtspCandidates[0];
+      for (const cand of rtspCandidates) {
+        const p = await this.probeRtspStream(cand);
+        if (p.ok) {
+          activeUrl = cand;
+          break;
+        }
+      }
+
+      if (activeUrl) {
+        const proc = spawn(
+          ffmpegBin,
+          [
+            '-rtsp_transport', 'tcp',
+            '-timeout', '5000000',
+            '-i', activeUrl,
+            '-vf', `fps=${Math.max(1, Math.min(10, Number(fps) || 3))}`,
+            '-f', 'mpjpeg',
+            '-q:v', '5',
+            'pipe:1',
+          ],
+          { windowsHide: true }
+        );
+        hub.proc = proc;
+
+        proc.stdout.on('data', (chunk) => {
+          for (const client of hub.clients) {
+            try { client.write(chunk); } catch { }
+          }
+        });
+
+        proc.on('close', () => {
+          for (const client of hub.clients) {
+            try { client.end(); } catch { }
+          }
+          hub.clients.clear();
+          this._mjpegHubs.delete(deviceId);
+        });
+      }
+    }
+
+    hub.clients.add(res);
+    res.on('close', () => {
+      hub.clients.delete(res);
+      if (hub.clients.size === 0) {
+        if (hub.proc && !hub.proc.killed) {
+          try { hub.proc.kill('SIGKILL'); } catch { }
+        }
+        this._mjpegHubs.delete(deviceId);
+      }
+    });
+  }
 }
 
 export const cameraStreamService = new CameraStreamService();
