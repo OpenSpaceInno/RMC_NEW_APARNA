@@ -66,6 +66,8 @@ export class CameraStreamService {
 
     /** @type {Map<string, { deviceId: string, streamName: string, ip: string, proc: import('child_process').ChildProcess | null, stopped: boolean, restartTimer: any, starting: boolean, codec: string | null, lastError: string | null, startedAt: number }>} */
     this.hlsWorkers = new Map();
+    /** @type {Map<string, { deviceId: string, streamName: string, proc: import('child_process').ChildProcess | null, stopped: boolean, restartTimer: any, lastError: string | null, startedAt: number }>} */
+    this.cloudRelays = new Map();
     this.bridgeWorkers = new Map();
     this._mjpegHubs = new Map();
     this._watchdogTimer = null;
@@ -106,6 +108,57 @@ export class CameraStreamService {
     } catch {
       // ignore
     }
+  }
+
+  isCloudServerMode() {
+    return String(process.env.IS_CLOUD_SERVER || '').toLowerCase() === 'true';
+  }
+
+  getCloudRtmpBase() {
+    if (this.isCloudServerMode() || String(process.env.CLOUD_STREAM_RELAY || '').toLowerCase() === 'false') {
+      return '';
+    }
+    return String(process.env.CLOUD_RTMP_TARGET || 'rtmp://213.210.37.249:1935').replace(/\/+$/, '');
+  }
+
+  hasPlaylistSegments(playlistPath) {
+    try {
+      if (!playlistPath || !fs.existsSync(playlistPath)) return false;
+      const content = fs.readFileSync(playlistPath, 'utf8');
+      return /\.ts\b/i.test(content);
+    } catch {
+      return false;
+    }
+  }
+
+  async probeHttpHls(streamName, timeoutMs = 2000) {
+    const cleanName = String(streamName || '').replace(/^\/+|\/+$/g, '');
+    if (!cleanName) return false;
+
+    const primaryHost = process.env.MEDIAMTX_HOST || '127.0.0.1';
+    const port = Number(process.env.MEDIAMTX_PORT || this.streamEndpoints.hlsPort || 8888);
+    const candidates = primaryHost === '213.210.37.249'
+      ? [primaryHost]
+      : [primaryHost, '213.210.37.249'];
+
+    const checkHost = async (host) => {
+      try {
+        const res = await fetch(`http://${host}:${port}/${cleanName}/index.m3u8`, {
+          method: 'GET',
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (!res.ok) return false;
+        const body = await res.text();
+        return body.includes('#EXTM3U');
+      } catch {
+        return false;
+      }
+    };
+
+    for (const host of candidates) {
+      if (await checkHost(host)) return true;
+    }
+    return false;
   }
 
   getBinaryPath(name = 'ffmpeg') {
@@ -249,7 +302,26 @@ export class CameraStreamService {
   /**
    * Stop an active camera HLS worker cleanly
    */
+  stopCloudRelay(deviceId) {
+    const relay = this.cloudRelays.get(deviceId);
+    if (!relay) return;
+    relay.stopped = true;
+    if (relay.restartTimer) {
+      clearTimeout(relay.restartTimer);
+      relay.restartTimer = null;
+    }
+    if (relay.proc && !relay.proc.killed) {
+      try {
+        relay.proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+    this.cloudRelays.delete(deviceId);
+  }
+
   stopCameraStream(deviceId) {
+    this.stopCloudRelay(deviceId);
     const worker = this.hlsWorkers.get(deviceId);
     if (!worker) return;
     worker.stopped = true;
@@ -268,6 +340,9 @@ export class CameraStreamService {
   }
 
   stopAllStreams() {
+    for (const deviceId of Array.from(this.cloudRelays.keys())) {
+      this.stopCloudRelay(deviceId);
+    }
     for (const deviceId of Array.from(this.hlsWorkers.keys())) {
       this.stopCameraStream(deviceId);
     }
@@ -276,6 +351,128 @@ export class CameraStreamService {
       clearInterval(this._watchdogTimer);
       this._watchdogTimer = null;
     }
+  }
+
+  startCloudRelay(cam, streamName, playlistPath) {
+    const cloudRtmpBase = this.getCloudRtmpBase();
+    if (!cloudRtmpBase || !cam?.device_id || !streamName || !playlistPath) return;
+
+    const parentWorker = this.hlsWorkers.get(cam.device_id);
+    if (!parentWorker || parentWorker.stopped) return;
+
+    const workingUrl = parentWorker.workingUrl;
+    if (!workingUrl) return;
+
+    const existing = this.cloudRelays.get(cam.device_id);
+    if (existing && !existing.stopped && (existing.proc || existing.restartTimer)) {
+      return;
+    }
+    if (existing) {
+      this.stopCloudRelay(cam.device_id);
+    }
+
+    const rtmpUrl = `${cloudRtmpBase}/${streamName}`;
+    const ffmpegBin = this.getFfmpegPath();
+    const isH264 = Boolean(parentWorker.isH264);
+    const transport = parentWorker.transport === 'udp' ? 'udp' : 'tcp';
+    const videoArgs = isH264
+      ? ['-c:v', 'copy']
+      : [
+          '-c:v', 'libx264',
+          '-preset', 'ultrafast',
+          '-tune', 'zerolatency',
+          '-profile:v', 'baseline',
+          '-level', '3.1',
+          '-g', '25',
+          '-keyint_min', '25',
+          '-sc_threshold', '0',
+          '-b:v', '1000k',
+          '-maxrate', '1400k',
+          '-bufsize', '2000k',
+          '-pix_fmt', 'yuv420p',
+        ];
+
+    const relayArgs = [
+      '-loglevel', 'warning',
+      '-rtsp_transport', transport,
+      '-fflags', '+genpts+nobuffer+discardcorrupt',
+      '-flags', 'low_delay',
+      '-timeout', '8000000',
+      '-i', workingUrl,
+      ...videoArgs,
+      '-an',
+      '-f', 'flv',
+      rtmpUrl,
+    ];
+
+    const relay = {
+      deviceId: cam.device_id,
+      streamName,
+      proc: null,
+      stopped: false,
+      restartTimer: null,
+      lastError: null,
+      startedAt: Date.now(),
+    };
+    this.cloudRelays.set(cam.device_id, relay);
+
+    const scheduleRetry = (delayMs = 5000) => {
+      if (relay.stopped || relay.restartTimer) return;
+      const activeParent = this.hlsWorkers.get(cam.device_id);
+      if (!activeParent || activeParent.stopped) {
+        this.cloudRelays.delete(cam.device_id);
+        return;
+      }
+      relay.restartTimer = setTimeout(() => {
+        relay.restartTimer = null;
+        if (!relay.stopped) launchRelay();
+      }, delayMs);
+    };
+
+    const launchRelay = () => {
+      if (relay.stopped) return;
+      const activeParent = this.hlsWorkers.get(cam.device_id);
+      if (!activeParent || activeParent.stopped) {
+        this.cloudRelays.delete(cam.device_id);
+        return;
+      }
+
+      console.log(`☁️ [CloudRelay] Pushing ${cam.name || cam.device_id} -> ${rtmpUrl} [mode=${isH264 ? 'copy' : 'h264-transcode'}]`);
+      const proc = spawn(
+        ffmpegBin,
+        relayArgs,
+        {
+          windowsHide: true,
+          stdio: ['ignore', 'ignore', 'pipe'],
+        }
+      );
+
+      relay.proc = proc;
+      relay.startedAt = Date.now();
+
+      let errTail = '';
+      proc.stderr?.on('data', (chunk) => {
+        errTail = (errTail + chunk.toString()).slice(-400);
+      });
+
+      proc.on('exit', (code) => {
+        relay.proc = null;
+        if (relay.stopped) return;
+        relay.lastError = errTail.trim() || `FFmpeg cloud relay exited with code ${code}`;
+        console.warn(`⚠️ [CloudRelay:${cam.device_id}] Disconnected (${relay.lastError}). Retrying in 5s...`);
+        scheduleRetry(5000);
+      });
+
+      proc.on('error', (err) => {
+        relay.proc = null;
+        if (relay.stopped) return;
+        relay.lastError = err.message;
+        console.warn(`⚠️ [CloudRelay:${cam.device_id}] Spawn error (${err.message}). Retrying in 6s...`);
+        scheduleRetry(6000);
+      });
+    };
+
+    launchRelay();
   }
 
   /**
@@ -312,6 +509,24 @@ export class CameraStreamService {
     const port = Number(rtsp.port) || 554;
     if (!ip) return { started: false, reason: 'Missing camera IP' };
 
+    const expectedHlsUrl = `/hls/${streamName}/index.m3u8`;
+    if (rtspRows.length > 0 && rtsp.hls_proxy_url !== expectedHlsUrl) {
+      await pool.query('UPDATE device_rtsp_config SET hls_proxy_url = ? WHERE device_id = ?', [expectedHlsUrl, cam.device_id]).catch(() => { });
+    }
+
+    // Cloud VPS cannot reach plant-local 192.168.x.x cameras directly; never mark them offline from Cloud!
+    if (this.isCloudServerMode() && this.isPrivateIp(ip)) {
+      const cloudActive = await this.probeHttpHls(streamName).catch(() => false);
+      return {
+        started: cloudActive,
+        streamName,
+        hlsUrl: expectedHlsUrl,
+        cloudRelay: true,
+        playlistReady: cloudActive,
+        reason: cloudActive ? null : 'Awaiting Plant PC / Electron edge relay to push live stream',
+      };
+    }
+
     const tcpCheck = await this.checkTcpPort(ip, port, 1200);
     if (!tcpCheck.reachable) {
       await pool.query("UPDATE camera_devices SET status = 'offline' WHERE device_id = ?", [cam.device_id]).catch(() => { });
@@ -319,12 +534,6 @@ export class CameraStreamService {
     }
 
     await pool.query("UPDATE camera_devices SET status = 'online', last_seen = NOW() WHERE device_id = ?", [cam.device_id]).catch(() => { });
-
-    // Ensure hls_proxy_url points cleanly to /hls/<streamName>/index.m3u8
-    const expectedHlsUrl = `/hls/${streamName}/index.m3u8`;
-    if (rtspRows.length > 0 && rtsp.hls_proxy_url !== expectedHlsUrl) {
-      await pool.query('UPDATE device_rtsp_config SET hls_proxy_url = ? WHERE device_id = ?', [expectedHlsUrl, cam.device_id]).catch(() => { });
-    }
 
     const candidates = buildCameraRtspCandidates(cam, rtsp);
     if (candidates.length === 0) {
@@ -407,6 +616,9 @@ export class CameraStreamService {
       deviceId: cam.device_id,
       streamName,
       ip,
+      workingUrl,
+      isH264,
+      transport: rtsp.transport === 'udp' ? 'udp' : 'tcp',
       proc: null,
       stopped: false,
       restartTimer: null,
@@ -461,9 +673,12 @@ export class CameraStreamService {
     // Wait briefly (up to 4s) for first playlist segment so callers get immediate live playback
     const deadline = Date.now() + 4000;
     while (Date.now() < deadline) {
-      if (fs.existsSync(playlistPath)) break;
+      if (this.hasPlaylistSegments(playlistPath)) break;
       await new Promise((r) => setTimeout(r, 250));
     }
+
+    // Automatically relay local camera stream up to Cloud MediaMTX (213.210.37.249:1935)
+    this.startCloudRelay(cam, streamName, playlistPath);
 
     return {
       started: true,
@@ -478,6 +693,10 @@ export class CameraStreamService {
    * Ensure all configured cameras in DB are streaming and supervise stale/disconnected streams
    */
   async ensurePlantBridgesRunning() {
+    if (this.isCloudServerMode()) {
+      console.log('☁️ [LiveStream] Cloud server mode active — proxying live HLS feeds via MediaMTX (private LAN probes disabled)');
+      return true;
+    }
     try {
       const [cams] = await pool.query(
         `SELECT c.device_id, c.name, c.ip_address, r.enabled
@@ -508,6 +727,7 @@ export class CameraStreamService {
   }
 
   async superviseCameraStreams() {
+    if (this.isCloudServerMode()) return;
     const [cams] = await pool.query(
       `SELECT c.device_id, c.ip_address, r.enabled
        FROM camera_devices c
@@ -551,6 +771,8 @@ export class CameraStreamService {
         if (stale) {
           console.warn(`🔄 [Watchdog] Stream ${worker.streamName} stalled >25s; restarting FFmpeg worker...`);
           this.syncCameraStream(cam.device_id, true).catch(() => { });
+        } else if (this.getCloudRtmpBase() && !this.cloudRelays.has(cam.device_id) && this.hasPlaylistSegments(playlistPath)) {
+          this.startCloudRelay({ device_id: cam.device_id, name: worker.streamName }, worker.streamName, playlistPath);
         }
       }
     }
@@ -559,6 +781,10 @@ export class CameraStreamService {
   async ensureStreamByName(streamName) {
     const cleanTarget = String(streamName || '').toLowerCase();
     if (!cleanTarget) return false;
+
+    if (this.isCloudServerMode()) {
+      return await this.probeHttpHls(cleanTarget).catch(() => false);
+    }
 
     for (const w of this.hlsWorkers.values()) {
       if (w.streamName === cleanTarget && w.proc && !w.proc.killed) {
@@ -600,8 +826,18 @@ export class CameraStreamService {
 
   async getDetailedDiagnostics() {
     const baseStatus = await this.getStreamStatus();
+    const isCloud = this.isCloudServerMode();
     const cameraProbes = await Promise.all(
       baseStatus.physicalCameras.map(async (cam) => {
+        if (isCloud && this.isPrivateIp(cam.ip)) {
+          const relayLive = Boolean(cam.streamActive);
+          return {
+            ...cam,
+            online: relayLive,
+            latencyMs: null,
+            probeError: relayLive ? null : 'Private plant LAN camera — start Plant PC / Electron app to relay live video',
+          };
+        }
         const probe = await this.checkTcpPort(cam.ip, 554, 700);
         return {
           ...cam,
@@ -614,8 +850,12 @@ export class CameraStreamService {
 
     const allCamerasOffline = cameraProbes.length > 0 && cameraProbes.every((c) => !c.online);
     const recommendation = allCamerasOffline
-      ? 'Cameras are currently unreachable on the local subnet.'
-      : 'Physical cameras connected and streaming via local FFmpeg HLS.';
+      ? (isCloud
+        ? 'No plant relays active on cloud MediaMTX yet. Open the desktop app on the Plant PC to stream LAN cameras.'
+        : 'Cameras are currently unreachable on the local subnet.')
+      : (isCloud
+        ? 'Cloud MediaMTX relay streams active.'
+        : 'Physical cameras connected and streaming via local FFmpeg HLS.');
 
     return {
       timestamp: new Date().toISOString(),
@@ -630,6 +870,7 @@ export class CameraStreamService {
   }
 
   async getStreamStatus() {
+    const isCloud = this.isCloudServerMode();
     const hlsOpen = await this.isPortOpen(this.streamEndpoints.hlsPort);
     const webrtcOpen = await this.isPortOpen(this.streamEndpoints.webrtcPort);
     const rtspOpen = await this.isPortOpen(this.streamEndpoints.rtspPort);
@@ -640,30 +881,41 @@ export class CameraStreamService {
     try {
       const [rows] = await pool.query('SELECT * FROM camera_devices ORDER BY created_at');
       if (Array.isArray(rows)) {
-        physicalCameras = rows.map((r) => {
-          const safePath = resolveStreamName(r.device_id);
-          const hlsUrl = `/hls/${safePath}/index.m3u8`;
-          const worker = this.hlsWorkers.get(r.device_id);
-          const playlistReady = fs.existsSync(this.getStreamPlaylistPath(safePath));
-          hlsUrls[safePath] = hlsUrl;
-          return {
-            id: r.device_id,
-            name: r.name,
-            ip: r.ip_address,
-            location: r.location,
-            hlsProxy: hlsUrl,
-            streamActive: Boolean(worker?.proc && !worker.proc.killed && playlistReady),
-            codec: worker?.codec || null,
-          };
-        });
+        physicalCameras = await Promise.all(
+          rows.map(async (r) => {
+            const safePath = resolveStreamName(r.device_id);
+            const hlsUrl = `/hls/${safePath}/index.m3u8`;
+            const worker = this.hlsWorkers.get(r.device_id);
+            const relay = this.cloudRelays.get(r.device_id);
+            const playlistReady = fs.existsSync(this.getStreamPlaylistPath(safePath));
+            const streamActive = isCloud
+              ? await this.probeHttpHls(safePath).catch(() => false)
+              : Boolean(worker?.proc && !worker.proc.killed && playlistReady);
+            hlsUrls[safePath] = hlsUrl;
+            return {
+              id: r.device_id,
+              name: r.name,
+              ip: r.ip_address,
+              location: r.location,
+              hlsProxy: hlsUrl,
+              streamActive,
+              cloudRelayActive: isCloud ? streamActive : Boolean(relay?.proc && !relay.proc.killed),
+              codec: worker?.codec || (streamActive && isCloud ? 'h264' : null),
+            };
+          })
+        );
       }
     } catch (e) {
       console.warn('Physical camera DB query notice:', e.message);
     }
 
     return {
+      mode: isCloud ? 'cloud' : 'edge',
       mediaServerActive: hlsOpen || this.hlsWorkers.size > 0,
       localHlsActiveCount: this.hlsWorkers.size,
+      cloudRelayActiveCount: isCloud
+        ? physicalCameras.filter((c) => c.streamActive).length
+        : Array.from(this.cloudRelays.values()).filter((r) => r.proc && !r.proc.killed).length,
       protocols: {
         hls: {
           port: this.streamEndpoints.hlsPort,
@@ -719,12 +971,20 @@ export class CameraStreamService {
     const apiPort = this.streamEndpoints.apiPort || 9997;
     const cleanUrl = this.sanitizeRtspUrl(sourceUrl);
 
-    const payload = JSON.stringify({
-      source: cleanUrl || 'publisher',
-      sourceProtocol: 'tcp',
-      sourceOnDemand: true,
-      overridePublisher: true,
-    });
+    const isPublisher = !cleanUrl || cleanUrl === 'publisher';
+    const payload = JSON.stringify(
+      isPublisher
+        ? {
+            source: 'publisher',
+            overridePublisher: true,
+          }
+        : {
+            source: cleanUrl,
+            sourceProtocol: 'tcp',
+            sourceOnDemand: true,
+            overridePublisher: true,
+          }
+    );
 
     const sendRequest = (method, urlPath) =>
       new Promise((resolve) => {
@@ -785,12 +1045,13 @@ export class CameraStreamService {
     const ffmpegBin = this.getFfmpegPath();
     for (const url of rtspCandidates) {
       try {
+        const isRtsp = String(url).toLowerCase().startsWith('rtsp://');
+        const inputFlags = isRtsp ? ['-rtsp_transport', 'tcp', '-timeout', '5000000'] : [];
         const buffer = await new Promise((resolve, reject) => {
           const proc = spawn(
             ffmpegBin,
             [
-              '-rtsp_transport', 'tcp',
-              '-timeout', '5000000',
+              ...inputFlags,
               '-y',
               '-i', url,
               '-frames:v', '1',
@@ -842,9 +1103,13 @@ export class CameraStreamService {
       hub = { clients: new Set(), proc: null, buffer: Buffer.alloc(0) };
       this._mjpegHubs.set(deviceId, hub);
 
-      // Find first working RTSP candidate
+      // Find first working RTSP candidate (or use RTMP/HTTP relay URL directly)
       let activeUrl = rtspCandidates[0];
       for (const cand of rtspCandidates) {
+        if (!String(cand).toLowerCase().startsWith('rtsp://')) {
+          activeUrl = cand;
+          break;
+        }
         const p = await this.probeRtspStream(cand);
         if (p.ok) {
           activeUrl = cand;
@@ -853,11 +1118,12 @@ export class CameraStreamService {
       }
 
       if (activeUrl) {
+        const isRtsp = String(activeUrl).toLowerCase().startsWith('rtsp://');
+        const inputFlags = isRtsp ? ['-rtsp_transport', 'tcp', '-timeout', '5000000'] : [];
         const proc = spawn(
           ffmpegBin,
           [
-            '-rtsp_transport', 'tcp',
-            '-timeout', '5000000',
+            ...inputFlags,
             '-i', activeUrl,
             '-vf', `fps=${Math.max(1, Math.min(10, Number(fps) || 3))}`,
             '-f', 'mpjpeg',

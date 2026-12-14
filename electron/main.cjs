@@ -94,12 +94,14 @@ async function bootApp() {
 
   // Configure embedded Express server to connect directly to central Server MySQL DB
   process.env.APARNA_EMBEDDED_SERVER = 'true';
+  process.env.IS_CLOUD_SERVER = 'false';
   process.env.NODE_ENV = 'production';
   process.env.DB_HOST = process.env.DB_HOST || '213.210.37.249';
   process.env.DB_PORT = process.env.DB_PORT || '3306';
   process.env.DB_USER = process.env.DB_USER || 'root';
   process.env.DB_PASSWORD = process.env.DB_PASSWORD || 'dharani_db_pass';
   process.env.DB_NAME = process.env.DB_NAME || 'Aparna_RMC_Db';
+  process.env.CLOUD_RTMP_TARGET = process.env.CLOUD_RTMP_TARGET || 'rtmp://213.210.37.249:1935';
   process.env.HLS_LIVE_DIR = hlsDir;
 
   const serverEntry = path.join(appRoot, 'server', 'index.js');

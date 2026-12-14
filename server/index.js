@@ -37,7 +37,7 @@ import dashboardRouter from './routes/dashboard.js';
 import ftpRouter from './routes/ftp.js';
 import ftpService from './ftp-service.js';
 import scaleService from './scale-service.js';
-import cameraStreamService from './camera-stream-service.js';
+import cameraStreamService, { resolveStreamName } from './camera-stream-service.js';
 import { runUsersMigration } from './migrations/run_user_migration.js';
 
 dotenv.config({ path: path.join(__dirname, '.env') });
@@ -80,8 +80,8 @@ app.use('/hls', async (req, res) => {
     return res.status(204).end();
   }
 
-  // 1. Check local self-contained FFmpeg HLS output directory
-  if (cleanRelPath) {
+  // 1. Check local self-contained FFmpeg HLS output directory (Edge / Plant PC mode only)
+  if (cleanRelPath && !cameraStreamService.isCloudServerMode()) {
     const localFilePath = path.resolve(cameraStreamService.hlsRootDir, cleanRelPath);
     if (localFilePath.startsWith(cameraStreamService.hlsRootDir)) {
       if (!fs.existsSync(localFilePath) && cleanRelPath.endsWith('/index.m3u8')) {
@@ -337,6 +337,20 @@ app.get('/api/cameras/:deviceId', async (req, res) => {
   }
 });
 
+function buildStreamCandidatesForServer(cam, rtspRow = {}) {
+  if (cameraStreamService.isCloudServerMode() && cameraStreamService.isPrivateIp(cam?.ip_address)) {
+    const streamName = resolveStreamName(cam.device_id);
+    const mediamtxHost = process.env.MEDIAMTX_HOST || '127.0.0.1';
+    const mediamtxPort = process.env.MEDIAMTX_PORT || 8888;
+    return [
+      `rtmp://${mediamtxHost}:1935/${streamName}`,
+      `http://${mediamtxHost}:${mediamtxPort}/${streamName}/index.m3u8`,
+      `rtsp://${mediamtxHost}:8554/${streamName}`,
+    ];
+  }
+  return buildCameraRtspCandidates(cam, rtspRow);
+}
+
 // Live Snapshot via FFmpeg (?probe=1, ?fresh=1, ?live=1&fps=3&stream=sub)
 app.get('/api/cameras/:deviceId/snapshot', async (req, res) => {
   try {
@@ -347,7 +361,7 @@ app.get('/api/cameras/:deviceId/snapshot', async (req, res) => {
     if (camRows.length === 0) return res.status(404).json({ error: 'Camera not found' });
     const cam = camRows[0];
     const [rtspRows] = await pool.query('SELECT * FROM device_rtsp_config WHERE device_id = ? LIMIT 1', [cam.device_id]);
-    const candidates = buildCameraRtspCandidates(cam, rtspRows[0] || {});
+    const candidates = buildStreamCandidatesForServer(cam, rtspRows[0] || {});
     const snap = await cameraStreamService.captureSnapshot(candidates);
     if (!snap.success) {
       return res.status(502).json({ error: snap.error });
@@ -370,7 +384,7 @@ app.get('/api/cameras/:deviceId/stream.mjpeg', async (req, res) => {
     if (camRows.length === 0) return res.status(404).json({ error: 'Camera not found' });
     const cam = camRows[0];
     const [rtspRows] = await pool.query('SELECT * FROM device_rtsp_config WHERE device_id = ? LIMIT 1', [cam.device_id]);
-    const candidates = buildCameraRtspCandidates(cam, rtspRows[0] || {});
+    const candidates = buildStreamCandidatesForServer(cam, rtspRows[0] || {});
     const fps = Number(req.query.fps) || 3;
     await cameraStreamService.attachMjpegClient(cam.device_id, candidates, fps, res);
   } catch (error) {
